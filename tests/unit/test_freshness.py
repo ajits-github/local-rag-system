@@ -309,3 +309,103 @@ def test_single_active_member_logs_no_warning(caplog):
         "freshness_multiple_active_family_members" in record.getMessage()
         for record in caplog.records
     )
+
+
+# --- Shared documents must not bridge tenant-specific version families ---------
+
+
+def _shared_base_with_two_tenant_successors():
+    return [
+        _v("shared", "policies/pricing.md", status="superseded", effective_from=date(2024, 1, 1)),
+        _v(
+            "a2",
+            "tenant_a/pricing-v2.md",
+            status="active",
+            effective_from=date(2024, 6, 1),
+            supersedes_source="policies/pricing.md",
+            tenant_id="tenant_a",
+        ),
+        _v(
+            "b2",
+            "tenant_b/pricing-v2.md",
+            status="active",
+            effective_from=date(2025, 1, 1),
+            supersedes_source="policies/pricing.md",
+            tenant_id="tenant_b",
+        ),
+    ]
+
+
+def test_each_tenant_keeps_its_own_current_successor_of_a_shared_base():
+    """Tenant B's newer successor never hides tenant A's own current version."""
+    versions = _shared_base_with_two_tenant_successors()
+
+    for tenant, own in (("tenant_a", "a2"), ("tenant_b", "b2")):
+        excluded = resolve_excluded_document_ids(
+            versions, as_of=None, include_superseded=False, view_tenant_id=tenant
+        )
+        assert own not in excluded
+        assert "shared" in excluded
+
+
+def test_tenant_without_a_successor_still_sees_the_shared_base():
+    """Another tenant's successor does not supersede the shared base for everyone."""
+    versions = _shared_base_with_two_tenant_successors()
+
+    excluded = resolve_excluded_document_ids(
+        versions, as_of=None, include_superseded=False, view_tenant_id="tenant_c"
+    )
+
+    assert "shared" not in excluded
+
+
+def test_unrestricted_caller_sees_every_tenant_successor():
+    """A cross-tenant caller gets each tenant's current version and no stale shared base."""
+    versions = _shared_base_with_two_tenant_successors()
+
+    excluded = resolve_excluded_document_ids(versions, as_of=None, include_superseded=False)
+
+    assert excluded == {"shared"}
+
+
+def test_as_of_resolution_is_also_per_tenant():
+    """Historical resolution keeps tenant A's version effective at that date."""
+    versions = _shared_base_with_two_tenant_successors()
+
+    excluded = resolve_excluded_document_ids(
+        versions, as_of=date(2025, 6, 1), include_superseded=False, view_tenant_id="tenant_a"
+    )
+
+    assert "a2" not in excluded
+
+
+def test_latest_document_resolves_within_the_callers_tenant_view():
+    """Naming the shared base resolves to the caller's own successor."""
+    versions = _shared_base_with_two_tenant_successors()
+
+    for tenant, expected in (
+        ("tenant_a", "tenant_a/pricing-v2.md"),
+        ("tenant_b", "tenant_b/pricing-v2.md"),
+        ("tenant_c", "policies/pricing.md"),
+    ):
+        resolved = resolve_current_document_source(
+            "policies/pricing.md", versions, tenant_id=tenant, view_tenant_id=tenant
+        )
+        assert resolved == expected
+
+
+def test_single_tenant_family_resolution_is_unchanged_for_an_unrestricted_caller():
+    """A family with one tenant behaves exactly as before for callers without a view."""
+    versions = [
+        _v("v1", "a/policy-v1.md", status="superseded", tenant_id="tenant_a"),
+        _v(
+            "v2",
+            "a/policy-v2.md",
+            status="active",
+            supersedes_source="a/policy-v1.md",
+            tenant_id="tenant_a",
+        ),
+    ]
+
+    assert resolve_excluded_document_ids(versions, None, False) == {"v1"}
+    assert resolve_excluded_document_ids(versions, None, False, view_tenant_id="tenant_a") == {"v1"}
