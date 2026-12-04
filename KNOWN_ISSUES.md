@@ -3264,6 +3264,27 @@ Database benchmarks run inside the compose network (`docker compose run rag-api 
 
 ---
 
+### OPS-021: An unpinned OpenTelemetry release broke every API request in CI and the Docker image
+
+**Status:** FIXED
+**Severity:** MAJOR
+**Area:** CI / dependency management
+**Affected code:** `pyproject.toml` dependency ranges
+
+**Problem**
+Every FastAPI request returned 500 in CI and in the built container (`/health` never came up), failing the unit, security-gate, integration and docker-build jobs at once. Locally everything passed.
+
+**Diagnosis**
+The traceback ended in `fastapi/telemetry/_asgi.py`: `get_logger() takes 1 positional argument but 3 positional arguments ... were given`. CI resolved `fastapi 0.165.1` with `opentelemetry-api 1.46.0`. The last green `main` run had `fastapi 0.165.0` with `opentelemetry-api 1.45.2`, and FastAPI's call is identical in both versions. OpenTelemetry 1.46.0 turned `opentelemetry._logs` into a deprecated alias of `opentelemetry.logs`, whose `get_logger` takes one positional argument. The local venv had older versions of both, so it never saw the pair.
+
+**Fix**
+Cap `opentelemetry-api`, `-sdk` and `-exporter-otlp-proto-http` at `<1.46` until FastAPI calls the new signature.
+
+**Interview takeaway**
+Open-ended `>=` ranges make every fresh install a new, untested combination. When CI breaks everywhere at once with a green local run, diff the resolved versions against the last green run before reading your own diff.
+
+---
+
 ## 8. Production-Hardening Gaps
 
 These are not bugs; they are scope boundaries and process-local designs that are acceptable for this project's current demo/learning-exercise posture but would need real work before a genuine multi-replica or enterprise production deployment.
@@ -3590,6 +3611,7 @@ The following issues are resolved, with a concrete fix and regression test cited
 | OPS-012 | Deployment | An nginx image worked in Compose and crash-looped in Kubernetes |
 | OPS-013 | Deployment | A Helm first install failed on hook ordering and a network policy |
 | OPS-014 | CI | A docs-only CI gate silently never skipped, because of a reversed reading of one option |
+| OPS-021 | CI | An unpinned OpenTelemetry release broke every API request in CI and the Docker image |
 | MULTI-001 | Multimodal | Shared asset folders paired the wrong images with the wrong documents |
 | MULTI-003 | Multimodal | A failing vision call would have failed the whole document |
 | CTX-001 | Context Engineering | Compression threshold was gated on item size, not remaining headroom |
