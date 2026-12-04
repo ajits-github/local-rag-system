@@ -449,8 +449,23 @@ Loaders without front matter (PDF/DOCX/HTML, plain Markdown) produce no
 authenticated uploads: a missing `tenant_id` is stamped with the caller's
 tenant; a matching one is kept; a different one is accepted only for a
 `cross_tenant_support_roles` holder, else 403 (`IngestGovernanceError`)
-before any write. `ingest_file(caller=None)` (CLI, unauthenticated
-requests) is unchanged.
+before any write. That resolution applies only to a new document.
+
+Once written, a document's owner tenant, `allowed_roles` and
+`classification` are recorded on its `documents` row
+(`governance_recorded`), and no ingestion path changes them.
+`replace_document_chunks` locks the row (`FOR UPDATE`), reads the record,
+and writes the new chunks with the recorded governance
+(`vectorstore/base.py:resolve_document_governance`). A tenant that differs
+from the recorded owner is refused with 403 for an authenticated caller,
+and kept for a caller-less ingest (CLI, scheduler, unauthenticated API) or
+a support-role caller that names no tenant. So a missing identity can
+neither clear an owner nor widen visibility, and two tenants' concurrent
+first uploads cannot both succeed. The same check also runs before the
+unchanged-document shortcut. Graph projection reads the record under the
+document's projection lock. The only way to change governance is
+`VectorStore.set_document_governance` (`scripts/set_document_governance.py`),
+which writes an audit row and clears the graph checksum.
 
 ### Atomic upload persistence
 
@@ -458,9 +473,14 @@ requests) is unchanged.
 unique sibling directory of the destination (same filesystem, same
 filename, so loader-derived titles and image names are correct). Size
 validation, parsing, governance, and the DB write all run against the
-staged file. Only after full success are extracted assets moved into
-`UPLOAD_DIR/assets/` and the file installed with `os.replace`; any failure
-deletes the staging directory, leaving a previously accepted file intact.
+staged file. Only after full success are extracted assets moved into the
+dataset's `assets/` folder and the file installed with `os.replace`; any
+failure deletes the staging directory, leaving a previously accepted file
+intact. Each dataset has its own directory under `UPLOAD_DIR`
+(`_dataset_upload_dir`: a sanitized slug plus a digest of the exact
+`dataset_id`), so the same filename uploaded to two datasets never shares a
+physical file; within one dataset the ownership check rejects a
+cross-tenant replacement before anything is installed.
 `ingest_file(source_override=...)` persists the stable destination path as
 `source`, so re-uploads keep the same `document_id`
 (`test_upload_staging_no_temp_leak.py`). Vision reads image bytes from the
@@ -1131,8 +1151,13 @@ order:
 filename word with the document (e.g. `ingestion-capacity-analysis.docx`
 and `capacity-view-01.png`), falling back to all candidates in sorted
 order (MULTI-001). With no `assets/` folder, the image's own bytes are
-written as `<stem>-figure-{n:02d}<ext>` (deterministic, idempotent on
-re-ingest).
+written as `<filename>-figure-{n:02d}<ext>` (e.g. `report.pdf-figure-01.png`;
+deterministic, idempotent on re-ingest, and distinct for `report.pdf` and
+`report.docx`). Whatever the loader emits, the writer and the change
+checksum resolve an image reference only inside the document's own
+directory (`ingestion/asset_paths.py:resolve_contained_asset`): absolute
+paths, `..` components, and symbolic links pointing outside are never
+hashed, read, or sent to a vision model.
 
 ### Vision: `OllamaVisionProvider`
 

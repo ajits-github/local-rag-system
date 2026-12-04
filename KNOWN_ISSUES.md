@@ -311,6 +311,8 @@ Recovery still needs a re-ingest to run; nothing retries on its own in the backg
 
 The first version of this fix did not work against a real outage. It set the checksum whenever extraction returned, but the real extractor returns normally on a failed health check or a lost write, and `extract_llm_facts` swallowed LLM failures, so a missed projection was recorded as complete and the retry never ran. Its test passed because the mock raised where the real code returns. `GraphExtractionStats.complete` now gates the checksum. Model output that cannot be parsed stays non-blocking, because retrying the same chunk would fail the same way on every ingest. Codex audit `DATA-N01` (2026-11-01). A dataset ingested during an outage under the first version can hold a false checksum, so reset and re-ingest its graph before relying on it.
 
+Independent audit `38.1` (2026-12-04, `main` at `7fbd29e`) finding 7 claimed the scheduler's unchanged shortcuts bypass this repair. **Not reproducible:** both shortcuts require `IngestionPipeline.checksum_is_file_digest`, which is `False` whenever graph extraction is active, so the scheduler always calls `ingest_file` and the repair runs. `test_scheduler_repairs_a_projection_lost_to_a_graph_outage` (`tests/unit/test_graph_projection_retry.py`) drives an outage and recovery through `scan_source` with the real pipeline; it passes on `7fbd29e` too. Finding 4's repair-governance gap is recorded under **SEC-017**; late projections of an older revision under **GRAPH-014**.
+
 ---
 
 ### BUG-016: Replacing or removing a referenced image did not invalidate the document that references it
@@ -355,6 +357,35 @@ Physical asset resolution is now separate from citation identity: `Writer.write`
 
 **Regression test**
 `test_vision_reads_the_staged_image_not_the_final_location` in `tests/unit/test_ingestion_asset_lineage.py` (a stale image at the final location, a new one in staging: only the staged bytes are described).
+
+---
+
+### BUG-018: Changing the embedding model or chunking left unchanged files on the old vectors
+
+**Status:** FIXED
+**Severity:** MODERATE
+**Area:** Ingestion / retrieval quality
+**Affected code:** `IngestionPipeline.pipeline_fingerprint`, `PgVectorStore.get_or_create_document_id`/`replace_document_chunks`, `documents.pipeline_fingerprint`, `scheduler._process_file`
+
+**Problem**
+Change detection compared only content (file bytes, plus image digests with vision on). Nothing recorded which embedding model, chunking settings, cleaner, or vision prompt built the stored chunks.
+
+**Failure scenario**
+Swap the embedding model for another of the same dimension and re-ingest: every unchanged file is skipped, new files get the new model's vectors, and the table silently mixes two embedding spaces with no dimension error. Reproduced on `7fbd29e`: the re-ingest under `model-b` returned `changed=False`, and the scheduler's digest shortcut never called `ingest_file`. (independent audit `38.1` (2026-12-04, `main` at `7fbd29e`), finding 12.)
+
+**Fix applied**
+A nullable `documents.pipeline_fingerprint` column (`scripts/init_db.py`, idempotent) stores a sha256 of the embedding provider/model/dimension/normalize, the full chunking config, the cleaner class, the vision provider/model/prompt version, and a manual `_PROCESSING_REVISION`. A mismatch, or no stored fingerprint at all, reports `changed=True`; the scheduler skips a file without loading it only when its stored fingerprint matches. `documents.checksum` is unchanged, so `corpus_digest` stays a pure content fingerprint.
+
+The first version let a row with no fingerprint *adopt* the current one without re-embedding. Review rejected that: a pre-upgrade row built with another model would have been marked compatible silently, which is the defect itself. Unknown now means rebuild.
+
+**Regression test**
+`test_embedding_model_change_reembeds_an_unchanged_file`, `test_unchanged_configuration_keeps_the_unchanged_shortcut`, `test_row_without_a_fingerprint_is_rebuilt_not_assumed_compatible`, `test_fingerprint_tracks_chunking_and_vision_configuration` (`tests/unit/test_ingestion_isolation_regressions.py`); `test_document_built_with_another_pipeline_fingerprint_is_reingested` (`tests/unit/test_ingestion_scheduler.py`). Against PostgreSQL: `test_pipeline_fingerprint_change_and_unknown_fingerprint_rebuild` (model A to model B re-embeds; a NULL fingerprint re-embeds).
+
+**Notes**
+Migration: run `scripts/init_db.py`. Every existing row has a NULL fingerprint, so its next ingest rebuilds it once (chunking, embedding, and, with graph extraction on, the graph projection). Documents that are never re-ingested, notably API uploads, keep serving their old vectors with a NULL fingerprint; list them with `SELECT dataset_id, count(*) FROM documents WHERE pipeline_fingerprint IS NULL GROUP BY 1`. Retrieval does not refuse mixed vectors. See [the upgrade procedure](docs/topics/ingestion.md#upgrading-an-existing-database). Rollback: older code ignores the column. Loader code changes are covered only when someone bumps `_PROCESSING_REVISION`.
+
+**Interview takeaway**
+"Unchanged input" is not "unchanged output". Version the transformation as well as the data.
 
 ---
 
@@ -418,6 +449,9 @@ One bad or temporarily unreachable image in a multi-page document blocking inges
 
 **Regression test**
 `test_vision_provider_call_failure_skips_image_without_failing_document` in `tests/unit/test_writer.py`.
+
+**Follow-up: a skipped image was never retried (independent audit `38.1` (2026-12-04, `main` at `7fbd29e`), finding 9)**
+Severity: MODERATE. Status: FIXED. Isolating the failure was right, but the document checksum still committed, so the next ingest of the unchanged file reported `changed=False` and the vision sibling chunk stayed missing until the file was edited (reproduced on `7fbd29e`: the recovered second ingest returned `changed=False`). `Writer.write_with_status` now reports failed vision calls, and `ingest_file` stores the document's `pipeline_fingerprint` with a `+vision-incomplete` suffix, so the next ingest sees a fingerprint mismatch and rebuilds it (cached descriptions are reused). Test: `test_vision_failure_is_retried_on_the_next_unchanged_ingest`. A persistently failing provider re-processes that document on every ingest, by design. Shares its mechanism with **BUG-018**.
 
 ---
 
@@ -734,7 +768,20 @@ Tenant A uploads `report.md` into a shared dataset. A different, independently i
 `ingest_file` now checks, before any changed-document write, whether the resolved `document_id` already has chunks owned by a different tenant (`VectorStore.get_document_owner_tenant_id`); a non-privileged caller is rejected with the same `IngestGovernanceError`/403 path the front-matter-mismatch case already used. A privileged (`cross_tenant_support_roles`) caller may still knowingly replace it.
 
 **Regression test**
-`test_non_privileged_caller_cannot_replace_a_document_already_owned_by_another_tenant` and `test_privileged_caller_may_replace_a_document_owned_by_another_tenant` in `tests/unit/test_ingestion_pipeline_governance.py`.
+`test_non_privileged_caller_cannot_replace_a_document_already_owned_by_another_tenant` and `test_privileged_caller_replaces_content_but_keeps_the_owner` in `tests/unit/test_ingestion_pipeline_governance.py`. A support role used to take ownership by re-uploading; since **SEC-027** it updates content and the recorded owner stays.
+
+**Follow-up: the check was racy and skipped for identical bytes (independent audit `38.1` (2026-12-04, `main` at `7fbd29e`), findings 1 and 4)**
+Status: **FIXED** (verified against PostgreSQL). Severity of the gap: CRITICAL.
+
+- *Problem.* The owner check read chunks in one transaction and `replace_document_chunks` wrote in another (time of check to time of use). It also ran only when `changed`, so identical bytes skipped it, and the unchanged branch can still rebuild the graph projection, which used the *requesting* caller's tenant.
+- *Reproduction.* With a barrier after both owner checks, two tenants' concurrent first uploads of one `(source, dataset_id)` both succeeded and the last writer replaced the other's chunks (`0` rejections on `7fbd29e`). Tenant B re-uploading tenant A's exact bytes raised nothing. A privileged identical re-upload repaired the graph `Document` node with `tenant_id=support_tenant` instead of the stored `tenant_a`. Graph fusion revalidates governance against Postgres, so no cross-tenant retrieval leak was observed.
+- *Fix.* `replace_document_chunks(enforce_owner=True, owner_tenant_id=...)` locks the `documents` row (`FOR UPDATE`) and re-reads the owner inside the write transaction, raising `DocumentOwnershipConflict` (mapped to `IngestGovernanceError`/403). The early check now runs before the unchanged shortcut, and graph repair takes governance from the stored chunks.
+- *Zero-chunk gap, closed in verification.* Ownership read only from chunks left an empty document unowned: tenant B could claim tenant A's zero-chunk document. A nullable `documents.owner_tenant_id` column now records the owner with every chunk replacement; the check reads it and falls back to chunks only for rows not yet backfilled. `scripts/init_db.py` adds it and backfills it from chunks (idempotent; 33 of 195 rows on the dev database had a tenant to backfill, the rest are untenanted).
+- *Tests.* `test_concurrent_first_ingest_by_two_tenants_cannot_overwrite_each_other`, `test_identical_bytes_from_another_tenant_are_rejected`, `test_owner_is_kept_for_a_document_with_no_chunks` (`tests/unit/test_ingestion_isolation_regressions.py`), `test_repair_uses_the_stored_owner_not_the_requesting_caller` (`tests/unit/test_graph_projection_retry.py`); the first three fail on `7fbd29e`. Against PostgreSQL (`tests/integration/test_ingestion_concurrency_pg.py`): `test_concurrent_cross_tenant_first_ingest_is_serialized_by_postgres` (two threads, barrier after both early checks: exactly one accepted, stored chunks all one tenant), `test_owner_survives_a_document_with_no_chunks`, `test_schema_migration_backfills_owner_and_is_idempotent`; stable over four consecutive runs.
+- *Residual, closed by **SEC-027**.* Governance is now recorded on the row and kept by every re-ingest, so a caller-less write cannot rewrite the owner and a tenant cannot claim a shared document.
+
+**Interview takeaway**
+An authorization check is only as strong as the transaction it shares with the write. Re-check inside the write's own lock, and check every branch that can mutate state, not only the one called "changed".
 
 ---
 
@@ -858,6 +905,154 @@ Do not reduce a configurable policy to a sort order. Keep the inputs the policy 
 
 **Notes**
 Codex audit `SEC-V01` (2026-11-02), rated CRITICAL there. Rated MAJOR here because nothing reachable from a shipped config sent data, but it was fixed first because the planned graph benchmark could reach it.
+
+---
+
+### SEC-023: An image reference could make ingestion read any file the server can read
+
+**Status:** FIXED
+**Severity:** MAJOR (reachable only with `vision.provider` enabled, off in both shipped configs)
+**Area:** Security / multimodal ingestion
+**Affected code:** `ingestion/asset_paths.py:resolve_contained_asset`, `Writer._with_vision_siblings`, `IngestionPipeline._document_checksum`
+
+**Problem**
+Image references were resolved with `(asset_base_dir / anchor).resolve()`, which normalizes a path but never checks that it stays inside the document's directory. The chunker filtered only by extension.
+
+**Failure scenario**
+An uploader writes `![x](../../other/secret.png)` or an absolute path. With vision on, the server hashes the file, sends its bytes to the vision model, and stores the description as a chunk under the uploader's own ACL, bypassing the referenced file's authorization. Reproduced on `7fbd29e` for `..` and absolute paths: the outside file's bytes changed the document checksum, proving they were read. (independent audit `38.1` (2026-12-04, `main` at `7fbd29e`), finding 2.)
+
+**Fix applied**
+One resolver for the writer and the checksum: it refuses absolute, drive-qualified, UNC, and `..` references, then requires the resolved path (symbolic links followed) to lie inside the document's directory. Refused references are logged and never read. Behavior change: a document can no longer use images from a sibling or parent directory (no corpus document does).
+
+**Regression test**
+`test_image_reference_outside_the_document_directory_is_never_read` (parent, absolute), `test_symlink_inside_the_document_directory_cannot_point_outside` (skipped on Windows without symlink rights; runs on Linux CI), `test_contained_image_reference_is_still_described`, `test_resolve_contained_asset_refuses_escaping_references` in `tests/unit/test_ingestion_isolation_regressions.py`.
+
+**Interview takeaway**
+`resolve()` canonicalizes a path; it does not authorize it. Containment must be an explicit check against the allowed root.
+
+---
+
+### SEC-024: Uploads with the same filename in different datasets shared one file on disk
+
+**Status:** FIXED
+**Severity:** MAJOR
+**Area:** Security / upload storage integrity
+**Affected code:** `api/routers/ingest.py:_dataset_upload_dir`/`_safe_upload_path`, `loaders/base.py:resolve_image_asset`
+
+**Problem**
+Database identity is `(source, dataset_id)`, but every upload was stored at `UPLOAD_DIR/<basename>`, and extracted images were named `<stem>-figure-NN` in one shared `assets/` folder.
+
+**Failure scenario**
+`report.pdf` uploaded to dataset `finance`, then a different `report.pdf` to `hr`: both database documents exist, but the second replaces the first's original file. `report.pdf` and `report.docx` also wrote the same `report-figure-01.png`, so one document's `source_anchor` pointed at the other's image. Reproduced on `7fbd29e`: both datasets resolved to `data\uploads\report.pdf`, and both documents to `assets/report-figure-01.png`. (independent audit `38.1` (2026-12-04, `main` at `7fbd29e`), finding 3.)
+
+**Fix applied**
+Uploads go to `UPLOAD_DIR/<slug>-<sha256(dataset_id)[:12]>/<basename>`, one contained path segment per dataset; extracted assets live in that dataset's `assets/`. Fallback asset names use the full filename (`report.pdf-figure-01.png`). Within one dataset, a cross-tenant same-name upload is rejected before install (**SEC-017**).
+
+**Regression test**
+`test_same_filename_in_two_datasets_keeps_two_independent_files`, `test_dataset_upload_directory_is_a_single_contained_segment`, `test_extracted_assets_of_same_stem_documents_do_not_collide` in `tests/unit/test_api_ingest_atomicity.py`.
+
+**Notes**
+Migration: documents uploaded before this change keep their old `source` (`data/uploads/<name>`), and re-uploading one would create a second document. `scripts/migrate_legacy_uploads.py` (dry run unless `--apply`) rewrites each legacy document's `source` in place, keeping its `document_id`, chunks, and embeddings, and copies its file into the dataset directory only when the bytes match the stored checksum. A `foreign_bytes` result means the shared file now holds another dataset's upload: that original is already lost on disk (its chunks are intact) and must be re-uploaded. The dev database showed the collision for real: two smoke-test datasets' documents both pointed at one `data/uploads/password-policy.md`. Test: `test_legacy_upload_migration_keeps_identity_and_never_copies_foreign_bytes`. Procedure: [Upgrading an existing database](docs/topics/ingestion.md#upgrading-an-existing-database).
+
+Two concurrent same-tenant uploads of one file can still install files out of order relative to the database commit; that window is bounded like **SEC-007**.
+
+---
+
+### SEC-025: Vision descriptions were cached without the alt text or tenant that shaped them
+
+**Status:** FIXED
+**Severity:** MODERATE (vision off by default)
+**Area:** Security / multimodal cache isolation
+**Affected code:** `ingestion/writer.py:vision_cache_prompt_key`, `Writer._with_vision_siblings`
+
+**Problem**
+The cache key was `(image sha256, provider, model, prompt_version)`, but `describe_image` also receives the document's alt text, which shapes the description.
+
+**Failure scenario**
+Tenant A ingests a chart with confidential alt text; tenant B ingests the same image bytes with different alt text and receives A's cached, alt-text-influenced description in its own chunks. Reproduced on `7fbd29e` with a recording provider: one call for two alt texts, and one call across two tenants. Whether a real model echoes the alt text was not tested. (independent audit `38.1` (2026-12-04, `main` at `7fbd29e`), finding 8.)
+
+**Fix applied**
+The stored `prompt_version` key becomes `<prompt_version>|ctx=<sha256(tenant_id, alt_text)[:32]>`. No schema change; the raw alt text is not stored. Old entries no longer match and are simply unused (optional cleanup: `DELETE FROM image_description_cache WHERE prompt_version NOT LIKE '%|ctx=%'`).
+
+**Regression test**
+`test_same_image_with_different_alt_text_is_described_separately`, `test_same_image_and_alt_text_is_not_shared_across_tenants` in `tests/unit/test_ingestion_isolation_regressions.py`.
+
+---
+
+### SEC-026: A correctly signed JWT without `exp` was valid forever
+
+**Status:** FIXED
+**Severity:** MODERATE
+**Area:** Security / authentication
+**Affected code:** `api/auth.py:verify_jwt` (also used by MCP identity resolution)
+
+**Problem**
+PyJWT validates `exp` only when present; `required_claims` (default and production) did not list it.
+
+**Failure scenario**
+A mistakenly minted or leaked token without `exp` is accepted indefinitely. This needs the signing key; it is not a forgery. Reproduced on `7fbd29e` with `config/production.yaml`: accepted. (independent audit `38.1` (2026-12-04, `main` at `7fbd29e`), finding 11.)
+
+**Fix applied**
+`verify_jwt` always adds `exp` to the required claims, whatever the config says. Every in-repo token minter already sets `exp`.
+
+**Regression test**
+`test_signed_token_without_exp_is_rejected`, `test_production_profile_rejects_a_signed_token_without_exp` in `tests/unit/test_jwt_auth.py`.
+
+**Notes**
+Still open as deployment configuration, not code: `config/production.yaml` leaves `issuer` and `audience` null, and there is no maximum token lifetime. Both need values from the real identity provider.
+
+---
+
+### SEC-027: Re-ingesting an API upload without a caller drops its caller-stamped tenant
+
+**Status:** FIXED
+**Severity:** MAJOR
+**Area:** Security / ingestion governance
+**Affected code:** `IngestionPipeline.ingest_file`, `PgVectorStore.replace_document_chunks`, `resolve_document_governance` (`vectorstore/base.py`), `scripts/init_db.py`, `scripts/set_document_governance.py`
+
+**Problem**
+An authenticated upload without front matter is stamped with the caller's tenant (**SEC-005**). A caller-less ingest of the same file (CLI, `make ingest`, scheduled scan, or `POST /ingest` with auth disabled) trusted the file's front matter alone, so it rewrote the document with `tenant_id=NULL`, which every tenant can read. Roles and classification were dropped the same way.
+
+**Root cause**
+Governance was a property of each write, not of the document. Every chunk replacement stamped whatever the current request carried, and `documents.owner_tenant_id` was overwritten with it. Only an authenticated, non-privileged caller was checked, so a missing identity meant no check at all. A privileged caller without front matter was also stamped with its own tenant, which silently moved another tenant's document to the support tenant. Reproduced before the fix: chunk tenants `{'tenant_a'}` after the API upload, `{None}` after a caller-less re-ingest of edited bytes.
+
+**Fix**
+- *Governance is recorded on the document.* `documents` gains `allowed_roles`, `classification` and `governance_recorded`, next to `owner_tenant_id`. The first write records them. With `governance_recorded` set, a NULL owner means a shared document, not an unknown one.
+- *Resolved inside the write transaction.* `replace_document_chunks` locks the row (`FOR UPDATE`), reads the record, and calls `resolve_document_governance`. An existing document always keeps its recorded owner, roles and classification, and the new chunks are written with them, whatever the loader produced. A caller-less write therefore cannot clear or reassign anything.
+- *A tenant mismatch is refused or preserved, never applied.* Authenticated callers are refused (403) when the resolved tenant differs from the recorded owner, including when a tenant tries to claim a shared document, or a support-role caller names a different tenant in front matter. Caller-less writes, and support-role writes that name no tenant, keep the recorded owner. Every ignored field emits an `ingest_governance_preserved` audit event.
+- *Every path goes through it.* API, CLI and scheduled ingestion all call `ingest_file`. The unchanged-document shortcuts write nothing. Graph projection (first write and repair) reads the record inside the per-document projection lock instead of taking governance from the request, and skips a document with nothing recorded.
+- *One administrative path.* `VectorStore.set_document_governance` (via `scripts/set_document_governance.py`; dry run unless `--apply`, `--actor` and `--reason` required) holds the projection lock, updates the row and every chunk in one transaction, writes a `document_governance_audit` row (previous and new values), logs `document_governance_changed`, and clears `graph_checksum`, so the next ingest re-projects the graph.
+- *Migration.* `scripts/init_db.py` adds the columns and the audit table, and backfills governance from each document's first chunk. It is idempotent and only touches rows not yet recorded. On the dev database: 209 of 210 documents recorded; the remaining one has no chunks and no owner.
+
+**Regression tests**
+- Unit (`tests/unit/test_ingestion_isolation_regressions.py`):
+  - `test_callerless_reingest_keeps_recorded_governance` (no front matter, and front matter naming another tenant);
+  - `test_owner_reupload_updates_content_but_not_roles_or_classification`;
+  - `test_support_role_reupload_without_a_tenant_keeps_the_owner`;
+  - `test_support_role_cannot_reassign_an_owner_through_front_matter`;
+  - `test_tenant_cannot_claim_a_shared_document`;
+  - `test_admin_change_is_kept_by_later_callerless_reingest`;
+  - `test_concurrent_callerless_and_owner_reingest_never_unowns_the_document`.
+- Unit (`tests/unit/test_graph_projection_retry.py`): `test_callerless_reingest_projects_the_recorded_owner`, `test_projection_reads_governance_changed_by_the_admin_operation`.
+- PostgreSQL (`tests/integration/test_ingestion_concurrency_pg.py`):
+  - `test_callerless_reingest_keeps_governance_and_tenant_isolation`: the row and chunks keep `tenant_a`/`finance`/`restricted`. A search finds the document as `tenant_a` with role `finance`, and not as `tenant_a` with another role, or as `tenant_b`.
+  - `test_cli_and_scheduler_reingest_keep_an_uploaded_documents_owner`: `ingest_path` and `scan_source`.
+  - `test_admin_change_is_audited_and_never_reverted_by_a_concurrent_reingest`: four rounds, each with a caller-less re-ingest and an administrative change released together by a barrier. The administrative change is always the governance left in place, there are four audit rows, and visibility moves to the new tenant.
+  - `test_admin_change_requires_actor_and_reason`.
+  - `test_schema_migration_backfills_governance_and_is_idempotent`.
+
+**Result**
+Verified against PostgreSQL, Neo4j and Ollama. Full integration suite with Ollama unreachable: 183 passed, 49 skipped (Ollama), 1 failed (the known Neo4j write-transaction timeout in `test_graph_authorization_isolation.py`; 12 of 12 passed on rerun). The six Ollama files covering ingestion, authorization and redaction, one per process: 40 passed. Unit: 1629 passed, 9 skipped; one wall-clock test failed under CPU contention and passed alone. Ruff and mypy pass.
+
+**Remaining limitations**
+- Owners can no longer change roles or classification by re-uploading; that is an administrative change now. It is deliberate: widening access is an ownership-level decision.
+- `status`, `document_version`, `trust_level` and `supersedes_source` still follow the latest front matter; they are lifecycle metadata, not the access-control set.
+- Authorization for the administrative operation is operational: whoever holds the database credentials can run it. There is no authenticated API route, and `--actor` is recorded as given, not verified.
+- After an administrative change the Neo4j copy of the ACL stays stale until the next ingest of that document re-projects it. Graph-derived evidence is revalidated against Postgres at query time (**SEC-018**, **GRAPH-011**).
+- A document with no chunks and no owner from before the migration stays unrecorded, and its next write records whatever that write carries.
+
+**Interview takeaway**
+Treat governance as state of the resource, not a parameter of each write. Once the owner is recorded and resolved under the same row lock as the write, a missing identity can only ever keep what is there, and changing ownership becomes an explicit, audited operation.
 
 ---
 
@@ -988,6 +1183,30 @@ That covered new claims only. `_maybe_reclaim` still took up to ten stale jobs r
 
 **Regression test**
 `distributed_state_experiment/tests/test_worker_bounded_claims.py` on that branch: with both slots blocked, the old loop issued `[2, 2, 2, ...]` claims; the fixed loop issues `[2]`. Ten stale entries reach a two-slot worker as a reclaim of 2, and renewal is checked against the real stream commands on `fakeredis`. The branch has no CI, so the tests were run locally.
+
+---
+
+### DIST-007: A scan that outlived its lock deleted the next scan's lock
+
+**Status:** FIXED
+**Severity:** MODERATE
+**Area:** Reliability / scheduled ingestion
+**Affected code:** `ingestion/scheduler.py:_acquire_lock_file`, `_break_stale_lock`, `_release_lock_file`
+
+**Problem**
+Release was an unconditional `unlink`, and stale takeover was `unlink` then create.
+
+**Failure scenario**
+Scan A stalls past `lock_stale_seconds`, scan B takes the lock over, A finishes and deletes B's lock, and scan C starts while B is still running. Reproduced on `7fbd29e` with that exact sequence. (independent audit `38.1` (2026-12-04, `main` at `7fbd29e`), finding 10.)
+
+**Fix applied**
+The lock file records a random owner token; release deletes it only if the token still matches. Takeover renames the stale lock to a unique name first and puts it back if it turns out to be a fresh lock created in between. A Postgres advisory lock was considered and not used: it needs a held connection per scan and still would not cover two hosts with different databases.
+
+**Regression test**
+`test_finished_scan_never_deletes_a_lock_another_scanner_took_over`, `test_release_with_a_foreign_token_keeps_the_lock`, `test_stale_lock_replaced_after_inspection_is_put_back` in `tests/unit/test_ingestion_scheduler.py` (deterministic, in one process; not run as three OS processes).
+
+**Notes**
+A and B still overlap once A's lock is taken over; without fencing tokens that is inherent to leases. Ingestion is race-safe per document, so the cost is duplicate work (**PROD-006**).
 
 ---
 
@@ -1322,6 +1541,30 @@ History-scope cases in `tests/unit/test_freshness_lifecycle_rules.py` and `tests
 
 ---
 
+### RET-015: A shared document joined two tenants' version families, hiding one tenant's current version
+
+**Status:** FIXED
+**Severity:** MAJOR
+**Area:** Retrieval / freshness / multi-tenancy
+**Affected code:** `retrieval/freshness.py:_tenant_views`/`_excluded_in_views`, `RetrievalPipeline.freshness_view_tenant`, `agent/tools.py:get_latest_document`
+
+**Problem**
+Links never join two different non-null tenants, but a `tenant_id=NULL` document links to both, and union-find groups transitively. Families were resolved dataset-wide, before the caller's ACL.
+
+**Failure scenario**
+Shared `pricing.md` superseded by tenant A's `a2` (2024) and tenant B's `b2` (2025), both active. The family keeps only `b2`; tenant A cannot read `b2` and loses `a2`, its own current policy. A tenant with no successor also lost the shared base. Reproduced on `7fbd29e`: `resolve_auth` for tenant A excluded `["a2", "shared"]`. (independent audit `38.1` (2026-12-04, `main` at `7fbd29e`), finding 6.)
+
+**Fix applied**
+A family is resolved per tenant view (that tenant's members plus shared ones). A caller restricted to one tenant (ACL enforced, no cross-tenant support role) is resolved in its own view. Any other caller gets every view, and a document is excluded only if every view containing it excludes it. Single-tenant families resolve exactly as before.
+
+**Regression test**
+`test_each_tenant_keeps_its_own_current_successor_of_a_shared_base`, `test_tenant_without_a_successor_still_sees_the_shared_base`, `test_unrestricted_caller_sees_every_tenant_successor`, `test_as_of_resolution_is_also_per_tenant`, `test_latest_document_resolves_within_the_callers_tenant_view`, `test_single_tenant_family_resolution_is_unchanged_for_an_unrestricted_caller` (`tests/unit/test_freshness.py`); `test_tenant_caller_keeps_its_own_successor_of_a_shared_base`, `test_support_role_caller_is_resolved_across_every_tenant_view` (`tests/unit/test_freshness_policy.py`).
+
+**Notes**
+The graph's `SUPERSEDES` edges and graph freshness are unchanged by this fix. Not re-benchmarked: the extra per-view work applies only to families that span several tenants.
+
+---
+
 ### GRAPH-001: Neo4j failed on one unknown config key and on a null inside a MERGE key
 
 **Status:** FIXED
@@ -1604,6 +1847,30 @@ The clause is null-safe and reads `coalesce(source_document_id, document_id)`, s
 
 **Notes**
 Found while verifying Codex audit `SEC-N02`, which suggested the change that would have triggered it. `dependency_path_query` searches in both directions, so `find_path` also now renders each hop's real direction (`A -> B <- C`) rather than a `->` for every hop.
+
+---
+
+### GRAPH-014: An older ingestion's late graph projection could replace a newer revision's
+
+**Status:** FIXED
+**Severity:** MAJOR
+**Area:** GraphRAG / ingestion consistency
+**Affected code:** `IngestionPipeline._run_graph_extraction`/`_project_document`, `VectorStore.graph_projection_lock`, `PgVectorStore.set_graph_checksum`
+
+**Problem**
+Postgres commits before graph extraction, which deletes and rewrites the document's facts and then records `graph_checksum`, all with no revision fence.
+
+**Failure scenario**
+V1's projection runs after V2 has committed and projected: it deletes V2's facts and writes V1's. Read-time revalidation drops V1's facts as stale, so GraphRAG has no evidence for the document. If V2 recorded `graph_checksum` just before V1's rewrite, the repair never runs. Reproduced on `7fbd29e`: the late V1 projection ran to completion (`complete=True`). (independent audit `38.1` (2026-12-04, `main` at `7fbd29e`), finding 5.)
+
+**Fix applied**
+Projection of one document runs under a Postgres session advisory lock (`pg_advisory_lock(hashtextextended('graph-projection:<id>'))`) and starts only if its checksum is still the document's stored checksum. `set_graph_checksum` updates only `WHERE checksum = <projected checksum>`. The content checksum is the revision; no new table, queue, or schema change.
+
+**Regression test**
+`test_late_projection_of_an_older_revision_is_refused`, `test_graph_checksum_is_not_advanced_for_a_revision_that_is_no_longer_current` (`tests/unit/test_graph_projection_retry.py`). Against PostgreSQL and a live Neo4j, with two concurrent ingestions of one document (`tests/integration/test_ingestion_concurrency_pg.py`): `test_newer_revision_waits_for_an_in_flight_projection_then_wins` (V2 commits while V1 projects; V2 blocks on the lock; order `v1-start, v1-end, v2-start, v2-end`; final `graph_checksum` and Neo4j `Document.checksum` both V2) and `test_late_older_revision_skips_publication_after_newer_one` (V1 stalls before the lock, V2 publishes, V1 then projects nothing). Also `test_graph_checksum_only_advances_for_the_current_revision`, `test_graph_projection_lock_excludes_a_second_holder`, and the updated `test_graph_checksum_set_read_and_clear`. Stable over four consecutive runs.
+
+**Notes**
+The lock holds one pooled connection for the length of a projection, which can be long with LLM extraction (pool default 5). Publication is still not atomic inside Neo4j; a crash mid-projection leaves partial facts that the next repair replaces (**BUG-015**).
 
 ---
 
@@ -3117,7 +3384,7 @@ A directory ingest now skips hidden directories and lock/swap files, and matches
 **Problem**
 The opt-in scheduler (disabled by default) has known limits:
 
-- Locking is an in-process lock plus an exclusive lock file. Two hosts scanning one share, or two processes both taking over the same stale lock, can overlap; ingestion itself is race-safe, so the cost is duplicate work.
+- Locking is an in-process lock plus an exclusive, token-owned lock file (see **DIST-007**). Two hosts scanning one share, or a stalled scan whose stale lock was taken over, can overlap; ingestion itself is race-safe, so the cost is duplicate work.
 - A rename is processed as delete plus add (new `document_id`), and `supersedes` links naming the old filename break. Renames are only counted (`probable_renames`).
 - Between ingesting a new file and deleting a removed one, both are briefly searchable.
 - The Prometheus counters live in the scheduler's own process, which serves no `/metrics`; logs and the manifest are the durable record.
@@ -3238,6 +3505,15 @@ The following issues are resolved, with a concrete fix and regression test cited
 | BUG-015 | Ingestion | A graph write failure after a successful vector commit had no durable retry |
 | BUG-016 | Ingestion | Replacing or removing a referenced image did not invalidate the document that references it |
 | BUG-017 | Ingestion | A staged upload could resolve vision assets against the wrong document version |
+| SEC-023 | Security | An image reference could make ingestion read any file the server can read |
+| SEC-024 | Security | Uploads with the same filename in different datasets shared one file on disk |
+| SEC-025 | Security | Vision descriptions were cached without the alt text or tenant that shaped them |
+| SEC-026 | Security | A correctly signed JWT without `exp` was valid forever |
+| SEC-027 | Security | Re-ingesting an API upload without a caller drops its caller-stamped tenant |
+| DIST-007 | Reliability | A scan that outlived its lock deleted the next scan's lock |
+| RET-015 | Retrieval | A shared document joined two tenants' version families, hiding one tenant's current version |
+| GRAPH-014 | GraphRAG | An older ingestion's late graph projection could replace a newer revision's |
+| BUG-018 | Ingestion | Changing the embedding model or chunking left unchanged files on the old vectors |
 | SEC-001 | Security | Document-level access control could not stop a legitimate reader from getting a secret |
 | SEC-002 | Security | A pattern written from one document missed a second credential format |
 | SEC-003 | Security | The system and user prompts were joined into one string before reaching the model |
@@ -3405,3 +3681,7 @@ Performed after restructuring:
 **Follow-up (2026-11-22, 37.1 freshness fixes):** **RET-008**, **RET-012**, **RET-013**, **PROD-002** and **PROD-005** fixed; **RET-010** narrowed (conflicting active versions now resolved by `supersedes` links); **RET-014** opened from the retrieval evaluation; **RET-007**, **RET-009** and **OPS-019** updated with the 10,000 to 100,000 document scale run, which also reproduced the PostgreSQL crash three times. The earlier follow-up line above is a point-in-time record.
 
 **Follow-up (2026-11-23 and 2026-11-25, version comparison and merge preparation):** **RET-014** fixed with an explicit `version_scope` (`history` keeps ACL predicates and audits each use), reproducible from the tracked fixture `data/version_history_demo_docs/` with `data/eval/version_history_gold.jsonl`. **OPS-019** stays open: the crash was reproduced with memory sampling and narrowed to PostgreSQL running pinned at its 1 GiB limit, but what sends the quit signal is unproven (`experiments/reports/postgres_memory_crash_investigation.md`). **AGT-005**, **AGT-006** and **AGT-007** moved from the summary table to section 10, since they were already fixed. **PROD-008** (a scheduler timing bug found by the full suite) fixed.
+
+**Follow-up (2026-12-04, independent audit 38.1 of `7fbd29e`):** 12 findings checked against the code. Confirmed and fixed: **SEC-023** (2), **SEC-024** (3), **RET-015** (6), **SEC-025** (8), the **MULTI-003** retry follow-up (9), **DIST-007** (10), **SEC-026** (11). Confirmed, fixed, and awaiting their Postgres integration run (`tests/integration/test_ingestion_concurrency_pg.py`): the **SEC-017** follow-up (1, 4), **GRAPH-014** (5), **BUG-018** (12). Not reproducible: finding 7 (see **BUG-015**). Each confirmed finding has a unit test that fails on `7fbd29e`.
+
+**Follow-up (2026-12-04, live verification of audit 38.1):** with PostgreSQL and Neo4j running, the **SEC-017** follow-up, **GRAPH-014** and **BUG-018** are FIXED (Postgres race, two concurrent graph publications against Neo4j, fingerprint change). Review changed two fixes: ownership is now recorded on `documents.owner_tenant_id` (the chunk-derived check left empty documents claimable), and a missing pipeline fingerprint now forces a rebuild instead of being adopted. `scripts/migrate_legacy_uploads.py` added for **SEC-024**. New: **SEC-027**, open. The 49 Ollama-dependent integration tests, run one file per process: 75 passed, 2 xfailed (AGT-004), 0 failed.

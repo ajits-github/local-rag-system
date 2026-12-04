@@ -354,7 +354,10 @@ HTTP request
   is what prevents the classic "`alg: none`"/algorithm-confusion attack),
   checking signature, expiration, issuer/audience (only when configured),
   and every claim in `required_claims` (default `sub`/`tenant_id`/
-  `roles`) via `options={"require": [...]}`. Returns a `VerifiedIdentity`
+  `roles`) plus `exp`, which is always required, via
+  `options={"require": [...]}`. A correctly signed token without `exp` is
+  rejected as `missing_claim`; PyJWT on its own only checks `exp` when it is
+  present. Returns a `VerifiedIdentity`
   (`subject`, `tenant_id`, `roles`, `issuer`, `audience`) or raises
   `AuthenticationError(reason=...)`, the reason is one of a fixed
   `Literal` set (`missing_token`/`invalid_signature`/`expired`/
@@ -440,6 +443,19 @@ HTTP request
   `allowed_roles` is deliberately left untouched by this fix, only
   `tenant_id` is the field whose absence the SQL predicate treats as
   globally visible.
+- **Recorded document governance.** The tenant resolution above applies
+  to a document's first write. After that, the owner tenant,
+  `allowed_roles` and `classification` live on the `documents` row and are
+  resolved inside the chunk-replacement transaction under a row lock.
+  Re-ingestion never changes them: an authenticated caller whose tenant
+  differs from the recorded owner gets 403. A caller-less ingest, or a
+  support-role caller naming no tenant, keeps the recorded values and
+  emits `ingest_governance_preserved`. Changing governance takes
+  `scripts/set_document_governance.py`, which requires `--actor` and
+  `--reason`, writes a `document_governance_audit` row, and emits
+  `document_governance_changed`. That script authorizes nobody itself:
+  anyone with the database credentials can run it, and `--actor` is
+  recorded as given. See `KNOWN_ISSUES.md` SEC-027.
 - **Atomic upload persistence** (follow-up fix, closing a gap an
   independent second review of the tenant-governance fix above caught
   before merge, and simultaneously fixing a separately-tracked upload-

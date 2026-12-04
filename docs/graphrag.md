@@ -84,7 +84,18 @@ unchanged re-ingest re-projects the document from its stored chunks, without
 re-embedding. That covers a graph write that failed while Neo4j was down,
 graph extraction enabled after ingestion, and a graph-only reset
 (`IngestionPipeline.reset_graph`, which deletes the dataset's facts and clears
-its graph checksums).
+its graph checksums). Every projection, first write or repair, takes the
+document's tenant, roles and classification from its recorded governance on
+the `documents` row, read under the projection lock, never from the request
+that triggered it; a repair takes lifecycle fields (status, version, trust)
+from its stored chunks.
+
+Projection of one document runs under a Postgres advisory lock
+(`VectorStore.graph_projection_lock`) and only while its checksum is still the
+document's stored checksum, so an older ingestion reaching the graph stage
+after a newer revision committed skips the projection instead of replacing
+the newer one. `set_graph_checksum` likewise records a checksum only while it
+is still current.
 
 - **Deterministic.** `extract_and_write_for_document` writes a `Document` node
   keyed on the Postgres `document_id`, a `Category` node with `PART_OF`, and a
