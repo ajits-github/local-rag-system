@@ -12,7 +12,7 @@ from rag.ingestion.pipeline import IngestionPipeline
 
 
 def test_graph_checksum_set_read_and_clear(require_postgres, config, tmp_path: Path):
-    """Unset after a vector-only ingest, recorded by set, and cleared per dataset."""
+    """Unset after a vector-only ingest, recorded only for the current checksum, then cleared."""
     ns = f"pytest-graph-checksum-{uuid.uuid4()}"
     doc = tmp_path / "doc.md"
     doc.write_text("Document Service depends on PostgreSQL.", encoding="utf-8")
@@ -21,8 +21,11 @@ def test_graph_checksum_set_read_and_clear(require_postgres, config, tmp_path: P
     document_id = pipeline.ingest_file(doc, ns)["document_id"]
     try:
         assert store.get_graph_checksum(document_id) is None
-        store.set_graph_checksum(document_id, "abc")
-        assert store.get_graph_checksum(document_id) == "abc"
+        current = store.get_document_checksums_by_id([document_id], ns)[document_id]
+        store.set_graph_checksum(document_id, "not-the-current-checksum")
+        assert store.get_graph_checksum(document_id) is None
+        store.set_graph_checksum(document_id, current)
+        assert store.get_graph_checksum(document_id) == current
         store.clear_graph_checksums(ns)
         assert store.get_graph_checksum(document_id) is None
     finally:

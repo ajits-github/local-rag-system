@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import logging
 import os
 import re
@@ -30,6 +31,7 @@ from rag.factory import (
 from rag.graph.client import Neo4jClient
 from rag.graph.extraction import GraphExtractionStats, extract_and_write_for_document
 from rag.graph.upsert import GraphWriter
+from rag.ingestion.asset_paths import resolve_contained_asset
 from rag.ingestion.governance import (
     IngestCallerContext,
     IngestGovernanceError,
@@ -40,13 +42,26 @@ from rag.loaders.registry import get_loader
 from rag.path_matching import source_matches_relevant
 from rag.prompts.loader import load_prompt_template
 from rag.schemas import Chunk, IngestionStats, RawDocument
-from rag.vectorstore.base import VectorStore
+from rag.vectorstore.base import (
+    DocumentGovernance,
+    DocumentOwnershipConflict,
+    TenantMismatchPolicy,
+    VectorStore,
+    resolve_document_governance,
+)
 from rag.vision.base import VisionProvider
 
 logger = logging.getLogger(__name__)
 
 # A Markdown image reference's target, as the structured chunker reads it.
 _IMAGE_REFERENCE_RE = re.compile(r"!\[[^\]\[]*\]\(([^()\s]+)\)")
+
+# Bump when loader or cleaner output changes, so stored chunks are rebuilt.
+_PROCESSING_REVISION = 1
+
+# Appended to a stored fingerprint when an image's vision description failed,
+# so the next ingest of the unchanged file retries the enrichment.
+_VISION_INCOMPLETE_SUFFIX = "+vision-incomplete"
 
 
 # Editor swap/backup files, Office lock files, and partial downloads.
@@ -254,6 +269,7 @@ class IngestionPipeline:
         )
         self._graph_llm = None
         self._graph_extraction_template = None
+        self._pipeline_fingerprint = self._compute_pipeline_fingerprint()
         if (
             self._graph_client is not None
             and config.graph.extraction.enabled
@@ -272,6 +288,34 @@ class IngestionPipeline:
     def vectorstore(self) -> VectorStore:
         """The `VectorStore` this pipeline writes to."""
         return self._vectorstore
+
+    @property
+    def pipeline_fingerprint(self) -> str:
+        """Digest of the configuration that determines stored chunks and embeddings."""
+        return self._pipeline_fingerprint
+
+    def _compute_pipeline_fingerprint(self) -> str:
+        """Hash the embedding, chunking, cleaner, and vision settings that shape stored chunks."""
+        embedding = self._config.embedding
+        vision = self._writer.vision_provider
+        identity = {
+            "revision": _PROCESSING_REVISION,
+            "embedding": [
+                embedding.provider,
+                embedding.model_name,
+                embedding.dimension,
+                embedding.normalize,
+            ],
+            "chunking": self._config.chunking.model_dump(mode="json"),
+            "cleaner": type(self._cleaner).__qualname__,
+            "vision": (
+                [vision.provider_name, vision.model_name, vision.prompt_version]
+                if vision is not None
+                else None
+            ),
+        }
+        encoded = json.dumps(identity, sort_keys=True, default=str).encode()
+        return hashlib.sha256(encoded).hexdigest()
 
     def reset_graph(self, dataset_id: str) -> None:
         """Clear only the graph side of `dataset_id`, so the next ingest re-projects it.
@@ -333,14 +377,14 @@ class IngestionPipeline:
             Folder-derived category tag, by default None.
         caller : IngestCallerContext | None, optional
             The authenticated caller's governance identity, if any. `None`
-            (the default) for the CLI/`ingest_path`, which never supply
-            one, and for `POST /ingest` when JWT auth is disabled or an
-            unauthenticated request was allowed through
-            (`insecure_dev_mode`); in that case the loaded document's own
-            `tenant_id` (front matter, or `None`) is persisted as parsed.
-            When set, `resolve_ingest_tenant_id` resolves the effective
-            `tenant_id` before any database write happens, so a rejected
-            upload leaves no trace.
+            (the default) for the CLI, the scheduler, and `POST /ingest`
+            when JWT auth is disabled or `insecure_dev_mode` let an
+            unauthenticated request through. A new document takes its
+            governance from the loaded front matter, with `tenant_id`
+            resolved by `resolve_ingest_tenant_id` when `caller` is set. An
+            existing document always keeps its recorded owner, roles, and
+            classification (see `VectorStore.replace_document_chunks`); a
+            caller-less ingest cannot change or clear them.
         source_override : str | None, optional
             When set, overrides the loaded document's `source` (normally
             `str(path)`) before it's persisted or used to resolve
@@ -363,19 +407,19 @@ class IngestionPipeline:
             If `caller` is set and either: the loaded document's
             `tenant_id` names a different tenant than `caller.tenant_id`
             without `caller` holding a cross-tenant support role (see
-            `rag.ingestion.governance.resolve_ingest_tenant_id`); or this
-            `(source, dataset_id)` already resolves to an existing
-            document owned by a different tenant's chunks, which would
-            otherwise let a caller's own, legitimate ingest permission
-            silently replace another tenant's content just because a
-            same-named upload happened to resolve to the same
-            `document_id`.
+            `rag.ingestion.governance.resolve_ingest_tenant_id`); or the
+            existing document's recorded owner differs from the resolved
+            tenant (see `_tenant_mismatch_policy`). The check runs before
+            the unchanged-document shortcut and again inside the
+            chunk-replacement transaction, so neither identical bytes nor
+            a concurrent upload can bypass it.
         """
         path = Path(path)
         if path.suffix.lower() not in self._config.ingestion.supported_extensions:
             raise ValueError(f"Unsupported extension '{path.suffix}' for {path}")
 
         raw_document = get_loader(path).load(path)
+        on_tenant_mismatch = self._tenant_mismatch_policy(caller, raw_document.tenant_id)
         updates: dict[str, Any] = {}
         if source_override is not None:
             updates["source"] = source_override
@@ -385,30 +429,27 @@ class IngestionPipeline:
             raw_document = raw_document.model_copy(update=updates)
         checksum = self._document_checksum(path, raw_document)
         document_id, changed = self._vectorstore.get_or_create_document_id(
-            source=raw_document.source, checksum=checksum, dataset_id=dataset_id
+            source=raw_document.source,
+            checksum=checksum,
+            dataset_id=dataset_id,
+            pipeline_fingerprint=self._pipeline_fingerprint,
         )
 
-        if changed and caller is not None:
-            # A legitimate ingest permission under one's OWN tenant must
-            # never become a cross-tenant destructive write just because
-            # another tenant's upload happened to resolve to the same
-            # (source, dataset_id) identity (e.g. the same filename shared
-            # across tenants in one dataset). Checked against the existing
-            # chunks' own tenant_id, not just the new content's resolved
-            # tenant_id, since governance.resolve_ingest_tenant_id only
-            # ever validated the latter.
-            existing_tenant_id = self._vectorstore.get_document_owner_tenant_id(document_id)
-            if (
-                existing_tenant_id is not None
-                and existing_tenant_id != raw_document.tenant_id
-                and not caller.is_privileged
-            ):
-                raise IngestGovernanceError(
-                    f"document_id={document_id!r} (source={raw_document.source!r}) already "
-                    f"belongs to tenant_id={existing_tenant_id!r}, which does not match the "
-                    "authenticated caller's own tenant, and the caller does not hold a "
-                    "cross-tenant support role."
-                )
+        requested = DocumentGovernance(
+            tenant_id=raw_document.tenant_id,
+            allowed_roles=raw_document.allowed_roles,
+            classification=raw_document.classification,
+        )
+        # Checked even for unchanged bytes, so a refused caller gets the same
+        # answer either way; the write below repeats it under the row lock.
+        if on_tenant_mismatch == "reject":
+            stored = self._vectorstore.get_document_governance_record(document_id)
+            try:
+                resolve_document_governance(document_id, stored, requested, "reject")
+            except DocumentOwnershipConflict as exc:
+                raise self._ownership_error(
+                    document_id, raw_document.source, exc.existing_tenant_id
+                ) from exc
 
         if not changed:
             logger.info(
@@ -424,7 +465,7 @@ class IngestionPipeline:
 
         cleaned = self._cleaner.clean(raw_document.content)
         chunk_spans = self._chunker.split(cleaned, source_type=raw_document.source_type)
-        chunks = self._writer.write(
+        chunks, vision_failures = self._writer.write_with_status(
             raw_document,
             document_id,
             chunk_spans,
@@ -432,9 +473,24 @@ class IngestionPipeline:
             category=category,
             asset_base_dir=path.parent,
         )
+        stored_fingerprint = self._pipeline_fingerprint + (
+            _VISION_INCOMPLETE_SUFFIX if vision_failures else ""
+        )
         # One transaction: the checksum and the chunk replacement commit together,
         # so a failure cannot leave the checksum ahead of the stored chunks.
-        self._vectorstore.replace_document_chunks(document_id, checksum, chunks)
+        try:
+            self._vectorstore.replace_document_chunks(
+                document_id,
+                checksum,
+                chunks,
+                pipeline_fingerprint=stored_fingerprint,
+                governance=requested,
+                on_tenant_mismatch=on_tenant_mismatch,
+            )
+        except DocumentOwnershipConflict as exc:
+            raise self._ownership_error(
+                document_id, raw_document.source, exc.existing_tenant_id
+            ) from exc
 
         logger.info(
             "ingested_document",
@@ -453,6 +509,34 @@ class IngestionPipeline:
         )
         return {"document_id": document_id, "chunks_written": len(chunks), "changed": True}
 
+    @staticmethod
+    def _tenant_mismatch_policy(
+        caller: IngestCallerContext | None, parsed_tenant_id: str | None
+    ) -> TenantMismatchPolicy:
+        """Decide whether a tenant differing from an existing document's owner is refused.
+
+        Without a caller there is no identity to refuse, so the stored owner
+        is kept. A support-role caller updating content without naming a
+        tenant keeps it too. Any other caller is refused rather than
+        silently reassigned, since ownership changes only through
+        `VectorStore.set_document_governance`.
+        """
+        if caller is None or (caller.is_privileged and parsed_tenant_id is None):
+            return "preserve"
+        return "reject"
+
+    @staticmethod
+    def _ownership_error(
+        document_id: str, source: str, existing_tenant_id: str | None
+    ) -> IngestGovernanceError:
+        """Build the error raised when a write would change `document_id`'s owner."""
+        owner = "shared (no tenant)" if existing_tenant_id is None else repr(existing_tenant_id)
+        return IngestGovernanceError(
+            f"document_id={document_id!r} (source={source!r}) is owned by {owner}; "
+            "ingestion cannot change a document's owner. Use the administrative "
+            "governance operation (scripts/set_document_governance.py)."
+        )
+
     def _document_checksum(self, path: Path, raw_document: RawDocument) -> str:
         """Return the change-detection checksum for `path`.
 
@@ -460,7 +544,8 @@ class IngestionPipeline:
         each referenced local image's digest (or `missing`) is folded in too,
         so replacing or removing an image re-ingests the document and drops
         its stale vision chunk; a document with no image references keeps
-        its plain-bytes checksum.
+        its plain-bytes checksum. A reference outside the document's
+        directory is never read (see `resolve_contained_asset`).
         """
         digest = hashlib.sha256(path.read_bytes())
         if self._writer.vision_provider is None:
@@ -468,10 +553,13 @@ class IngestionPipeline:
         for anchor in sorted(set(_IMAGE_REFERENCE_RE.findall(raw_document.content))):
             if "://" in anchor:
                 continue
-            asset = (path.parent / anchor).resolve()
-            asset_digest = (
-                hashlib.sha256(asset.read_bytes()).hexdigest() if asset.is_file() else "missing"
-            )
+            asset = resolve_contained_asset(path.parent, anchor)
+            if asset is None:
+                asset_digest = "outside"
+            elif asset.is_file():
+                asset_digest = hashlib.sha256(asset.read_bytes()).hexdigest()
+            else:
+                asset_digest = "missing"
             digest.update(f"|{anchor}|{asset_digest}".encode())
         return digest.hexdigest()
 
@@ -496,7 +584,9 @@ class IngestionPipeline:
 
         Covers a graph write that failed after the vector commit, a graph-only
         reset, and graph extraction enabled after the document was ingested.
-        Uses the stored chunks, so nothing is re-embedded.
+        Uses the stored chunks, so nothing is re-embedded, and their
+        lifecycle metadata rather than the current request's;
+        `_run_graph_extraction` applies the recorded access governance.
         """
         if not self._graph_extraction_active():
             return
@@ -508,6 +598,17 @@ class IngestionPipeline:
             # e.g. a database not yet migrated by scripts/init_db.py; never fail the ingest.
             logger.warning("Graph projection check failed for %s", document_id, exc_info=True)
             return
+        if chunks:
+            stored = chunks[0].metadata
+            raw_document = raw_document.model_copy(
+                update={
+                    "status": stored.status,
+                    "document_version": stored.document_version,
+                    "trust_level": stored.trust_level,
+                    "supersedes_source": stored.supersedes_source,
+                    "title": stored.title,
+                }
+            )
         logger.info(
             "graph_projection_repair",
             extra={"document_id": document_id, "dataset_id": dataset_id, "chunks": len(chunks)},
@@ -536,6 +637,13 @@ class IngestionPipeline:
         it behind and the next unchanged re-ingest retries (see
         `_repair_graph_projection`).
 
+        Runs under `VectorStore.graph_projection_lock` and only while
+        `checksum` is still the document's stored checksum, so an older
+        ingestion that reaches this stage late cannot replace a newer
+        revision's projection. The owner, roles, and classification are
+        read from the document record under that lock, never taken from
+        the request, and a document with none recorded is not projected.
+
         Returns
         -------
         GraphExtractionStats | None
@@ -546,46 +654,77 @@ class IngestionPipeline:
             return None
         assert self._graph_client is not None and self._graph_writer is not None
         try:
-            supersedes_document_id = None
-            if raw_document.supersedes_source:
-                versions = self._vectorstore.list_document_versions(dataset_id)
-                supersedes_document_id = next(
-                    (
-                        v.document_id
-                        for v in versions
-                        if source_matches_relevant(v.source, raw_document.supersedes_source)
-                    ),
-                    None,
+            with self._vectorstore.graph_projection_lock(document_id):
+                current = self._vectorstore.get_document_checksums_by_id([document_id], dataset_id)
+                if current.get(document_id) != checksum:
+                    logger.info(
+                        "graph_projection_superseded",
+                        extra={"document_id": document_id, "dataset_id": dataset_id},
+                    )
+                    return None
+                governance = self._vectorstore.get_document_governance_record(document_id)
+                if governance is None:
+                    logger.warning(
+                        "graph_projection_skipped_no_governance",
+                        extra={"document_id": document_id, "dataset_id": dataset_id},
+                    )
+                    return None
+                raw_document = raw_document.model_copy(update=governance.model_dump())
+                return self._project_document(
+                    raw_document, document_id, dataset_id, category, checksum, chunks
                 )
-            stats = extract_and_write_for_document(
-                self._graph_writer,
-                self._graph_client,
-                self._config,
-                self._graph_llm,
-                self._graph_extraction_template,
-                document_id=document_id,
-                dataset_id=dataset_id,
-                tenant_id=raw_document.tenant_id,
-                source=raw_document.source,
-                title=raw_document.title,
-                category=category,
-                classification=raw_document.classification,
-                status=raw_document.status,
-                document_version=raw_document.document_version,
-                trust_level=raw_document.trust_level,
-                allowed_roles=raw_document.allowed_roles,
-                checksum=checksum,
-                supersedes_document_id=supersedes_document_id,
-                chunks=chunks,
-            )
-            if stats.complete:
-                self._vectorstore.set_graph_checksum(document_id, checksum)
-            else:
-                logger.warning("Graph projection incomplete for %s", document_id)
-            return stats
         except Exception:
             logger.warning("Graph extraction failed for %s", document_id, exc_info=True)
             return None
+
+    def _project_document(
+        self,
+        raw_document: RawDocument,
+        document_id: str,
+        dataset_id: str,
+        category: str | None,
+        checksum: str,
+        chunks: list[Chunk],
+    ) -> GraphExtractionStats:
+        """Write one document's graph projection; the caller holds its projection lock."""
+        assert self._graph_client is not None and self._graph_writer is not None
+        supersedes_document_id = None
+        if raw_document.supersedes_source:
+            versions = self._vectorstore.list_document_versions(dataset_id)
+            supersedes_document_id = next(
+                (
+                    v.document_id
+                    for v in versions
+                    if source_matches_relevant(v.source, raw_document.supersedes_source)
+                ),
+                None,
+            )
+        stats = extract_and_write_for_document(
+            self._graph_writer,
+            self._graph_client,
+            self._config,
+            self._graph_llm,
+            self._graph_extraction_template,
+            document_id=document_id,
+            dataset_id=dataset_id,
+            tenant_id=raw_document.tenant_id,
+            source=raw_document.source,
+            title=raw_document.title,
+            category=category,
+            classification=raw_document.classification,
+            status=raw_document.status,
+            document_version=raw_document.document_version,
+            trust_level=raw_document.trust_level,
+            allowed_roles=raw_document.allowed_roles,
+            checksum=checksum,
+            supersedes_document_id=supersedes_document_id,
+            chunks=chunks,
+        )
+        if stats.complete:
+            self._vectorstore.set_graph_checksum(document_id, checksum)
+        else:
+            logger.warning("Graph projection incomplete for %s", document_id)
+        return stats
 
     def ingest_path(
         self, path: Path, dataset_id: str, *, allow_mass_delete: bool = False
@@ -723,8 +862,9 @@ class IngestionPipeline:
         """Whether a document's stored checksum is exactly the sha256 of its file bytes.
 
         True when no vision provider folds image digests into the checksum
-        and no graph projection could need repair, so an unchanged file can
-        be skipped without loading it.
+        and no graph projection could need repair, so an unchanged file whose
+        stored `pipeline_fingerprint` also matches can be skipped without
+        loading it.
         """
         return self._writer.vision_provider is None and not self._graph_extraction_active()
 

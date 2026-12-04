@@ -8,7 +8,11 @@ specific backend.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict
 
 from rag.retrieval.authorization import AuthorizationContext
 from rag.schemas import Chunk, ChunkMetadata, DocumentVersionInfo, SearchResult
@@ -37,6 +41,85 @@ ALLOWED_FILTER_FIELDS = {
 }
 
 
+class DocumentOwnershipConflict(Exception):
+    """A write was refused because it would change the document's recorded owner tenant."""
+
+    def __init__(self, document_id: str, existing_tenant_id: str | None) -> None:
+        """Record the conflicting document and its recorded owner (`None` for shared)."""
+        self.document_id = document_id
+        self.existing_tenant_id = existing_tenant_id
+        super().__init__(
+            f"document_id={document_id!r} already belongs to tenant_id={existing_tenant_id!r}"
+        )
+
+
+class DocumentGovernance(BaseModel):
+    """Access-control governance recorded on a document row.
+
+    Set when the document is first written and kept by every later
+    re-ingestion; only `VectorStore.set_document_governance` changes it.
+    `tenant_id=None` is a shared document, visible to every tenant.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    tenant_id: str | None = None
+    allowed_roles: list[str] | None = None
+    classification: str | None = None
+
+
+GOVERNANCE_FIELDS = ("tenant_id", "allowed_roles", "classification")
+
+TenantMismatchPolicy = Literal["reject", "preserve"]
+
+
+def resolve_document_governance(
+    document_id: str,
+    stored: DocumentGovernance | None,
+    requested: DocumentGovernance,
+    on_tenant_mismatch: TenantMismatchPolicy,
+) -> DocumentGovernance:
+    """Return the governance a write to `document_id` must persist.
+
+    A document with nothing recorded takes `requested`. Otherwise the
+    stored governance always wins, so no ingestion path can change an
+    existing document's owner, roles, or classification.
+
+    Parameters
+    ----------
+    document_id : str
+        The document being written.
+    stored : DocumentGovernance | None
+        Recorded governance, or `None` when nothing is recorded yet.
+    requested : DocumentGovernance
+        Governance of the content being written.
+    on_tenant_mismatch : {"reject", "preserve"}
+        What to do when `requested.tenant_id` differs from the stored
+        owner: raise, or keep the stored owner.
+
+    Returns
+    -------
+    DocumentGovernance
+        The governance to persist.
+
+    Raises
+    ------
+    DocumentOwnershipConflict
+        If the tenants differ and `on_tenant_mismatch` is `"reject"`.
+    """
+    if stored is None:
+        return requested
+    if requested.tenant_id != stored.tenant_id and on_tenant_mismatch == "reject":
+        raise DocumentOwnershipConflict(document_id, stored.tenant_id)
+    return stored
+
+
+def apply_governance(chunks: list[Chunk], governance: DocumentGovernance) -> list[Chunk]:
+    """Return `chunks` with their access-control metadata set to `governance`."""
+    update = governance.model_dump()
+    return [c.model_copy(update={"metadata": c.metadata.model_copy(update=update)}) for c in chunks]
+
+
 class VectorStore(ABC):
     """Persists embedded chunks and serves similarity search over them.
 
@@ -57,7 +140,11 @@ class VectorStore(ABC):
 
     @abstractmethod
     def get_or_create_document_id(
-        self, source: str, checksum: str, dataset_id: str
+        self,
+        source: str,
+        checksum: str,
+        dataset_id: str,
+        pipeline_fingerprint: str | None = None,
     ) -> tuple[str, bool]:
         """Look up (or register) the stable document_id for (source, dataset_id).
 
@@ -89,41 +176,95 @@ class VectorStore(ABC):
             sha256 of the current file bytes.
         dataset_id : str
             Namespace this document belongs to.
+        pipeline_fingerprint : str | None, optional
+            Identity of the processing configuration (embedding model,
+            chunking, vision). When given, a stored fingerprint that differs,
+            or none at all, also reports `changed=True`: a row whose build
+            configuration is unknown is never assumed compatible.
 
         Returns
         -------
         tuple[str, bool]
             ``(document_id, changed)`` where `changed` is True when this is
-            a new source or its checksum differs from the last checksum
-            successfully committed via `replace_document_chunks`. i.e. the
+            a new source, its checksum differs from the last checksum
+            successfully committed via `replace_document_chunks`, or its
+            stored pipeline fingerprint differs from `pipeline_fingerprint`. i.e. the
             writer stage should (re)embed and replace that document's
             chunks.
         """
 
     @abstractmethod
     def get_document_owner_tenant_id(self, document_id: str) -> str | None:
-        """Return the `tenant_id` already persisted on `document_id`'s existing chunks, if any.
-
-        Used only by `IngestionPipeline.ingest_file`'s governance check,
-        immediately before a `changed=True` document is about to have its
-        chunks replaced: a brand-new `document_id` (no chunks written yet)
-        and an existing document whose chunks all have `tenant_id IS NULL`
-        (pre-governance content, globally visible by design) both return
-        `None`, since neither asserts an existing owner to protect. Never
-        consulted when `caller is None` (unauthenticated/CLI ingestion,
-        which has no tenant concept to check against).
+        """Return the tenant that owns `document_id`, if any.
 
         Parameters
         ----------
         document_id : str
-            The document whose existing chunks (if any) to check.
+            The document to check.
 
         Returns
         -------
         str | None
-            One of the existing chunks' non-null `tenant_id`, or `None` if
-            no chunks exist yet or every existing chunk is untenanted.
+            `get_document_governance_record(document_id).tenant_id`, or
+            `None` for a shared document or one with nothing recorded.
         """
+
+    def get_document_governance_record(self, document_id: str) -> DocumentGovernance | None:
+        """Return the governance recorded on `document_id`, or `None` if none is.
+
+        The document row is authoritative. A row written before governance
+        was recorded there falls back to its first chunk. The default
+        derives only the owner from `get_document_owner_tenant_id`.
+
+        Parameters
+        ----------
+        document_id : str
+            The document to read.
+
+        Returns
+        -------
+        DocumentGovernance | None
+            The recorded governance; `None` for a new document with nothing
+            written yet.
+        """
+        owner = self.get_document_owner_tenant_id(document_id)
+        return DocumentGovernance(tenant_id=owner) if owner is not None else None
+
+    def set_document_governance(
+        self, document_id: str, governance: DocumentGovernance, *, actor: str, reason: str
+    ) -> tuple[DocumentGovernance | None, DocumentGovernance]:
+        """Change a document's recorded governance: the one administrative path that may.
+
+        Updates the document row and every chunk in one transaction,
+        records an audit row, and clears the graph checksum so the next
+        ingest re-projects the graph with the new governance. Callers are
+        responsible for authorizing the operator; the store only requires
+        that `actor` and `reason` are given.
+
+        Parameters
+        ----------
+        document_id : str
+            The document to change.
+        governance : DocumentGovernance
+            The new governance.
+        actor : str
+            Operator identity recorded in the audit trail.
+        reason : str
+            Justification recorded in the audit trail.
+
+        Returns
+        -------
+        tuple[DocumentGovernance | None, DocumentGovernance]
+            The previous and the new governance.
+
+        Raises
+        ------
+        ValueError
+            If `actor` or `reason` is empty.
+        KeyError
+            If `document_id` does not exist.
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot change document governance")
 
     @abstractmethod
     def delete_chunks_by_document_id(self, document_id: str) -> None:
@@ -144,7 +285,16 @@ class VectorStore(ABC):
         """
 
     @abstractmethod
-    def replace_document_chunks(self, document_id: str, checksum: str, chunks: list[Chunk]) -> None:
+    def replace_document_chunks(
+        self,
+        document_id: str,
+        checksum: str,
+        chunks: list[Chunk],
+        *,
+        pipeline_fingerprint: str | None = None,
+        governance: DocumentGovernance | None = None,
+        on_tenant_mismatch: TenantMismatchPolicy = "preserve",
+    ) -> DocumentGovernance:
         """Atomically commit a document's checksum and replace its chunks.
 
         The one write path `IngestionPipeline.ingest_file` uses once a
@@ -158,6 +308,11 @@ class VectorStore(ABC):
         through must leave neither the checksum nor the chunks changed, so
         a retry correctly sees `changed=True` again and repairs itself.
 
+        Governance is resolved in the same transaction, with the document
+        row locked, by `resolve_document_governance`: an existing
+        document keeps its recorded owner, roles, and classification, and
+        the stored chunks are written with them whatever `chunks` carry.
+
         Parameters
         ----------
         document_id : str
@@ -168,6 +323,26 @@ class VectorStore(ABC):
         chunks : list[Chunk]
             The new chunks to persist, replacing any existing ones for
             `document_id`. Each chunk must already have its embedding set.
+        pipeline_fingerprint : str | None, optional
+            Processing-configuration identity committed with the chunks
+            (see `get_or_create_document_id`).
+        governance : DocumentGovernance | None, optional
+            Governance of the content being written; recorded only for a
+            document with none recorded yet. Defaults to the first chunk's.
+        on_tenant_mismatch : {"preserve", "reject"}, optional
+            See `resolve_document_governance`. Defaults to keeping the
+            stored owner.
+
+        Returns
+        -------
+        DocumentGovernance
+            The governance persisted on the document and its chunks.
+
+        Raises
+        ------
+        DocumentOwnershipConflict
+            If `on_tenant_mismatch` is `"reject"` and the requested tenant
+            differs from the recorded owner. Nothing is written.
         """
 
     @abstractmethod
@@ -334,6 +509,10 @@ class VectorStore(ABC):
     def set_graph_checksum(self, document_id: str, checksum: str) -> None:
         """Record that `checksum` was successfully projected into the graph.
 
+        Implementations must record it only while `checksum` is still the
+        document's current checksum, so an older projection that finishes
+        late cannot mark a newer revision as projected.
+
         Parameters
         ----------
         document_id : str
@@ -341,6 +520,36 @@ class VectorStore(ABC):
         checksum : str
             The document checksum the projection was built from.
         """
+
+    @contextmanager
+    def graph_projection_lock(self, document_id: str) -> Iterator[None]:
+        """Hold an exclusive, cross-process lock on one document's graph projection.
+
+        The default is a no-op for backends without a shared lock service.
+
+        Parameters
+        ----------
+        document_id : str
+            The document whose projection is being rebuilt.
+        """
+        yield
+
+    def get_document_pipeline_fingerprints(self, dataset_id: str) -> dict[str, str | None]:
+        """Return each document's stored pipeline fingerprint, keyed by `source`.
+
+        The default reports none, which callers treat as "unknown, reprocess".
+
+        Parameters
+        ----------
+        dataset_id : str
+            Namespace to read.
+
+        Returns
+        -------
+        dict[str, str | None]
+            `source` to stored fingerprint (`None` when never recorded).
+        """
+        return {}
 
     @abstractmethod
     def clear_graph_checksums(self, dataset_id: str) -> None:

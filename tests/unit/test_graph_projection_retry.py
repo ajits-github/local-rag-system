@@ -8,12 +8,19 @@ the real extractor returns normally on an outage rather than raising.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 
 from rag.config import load_config
 from rag.graph.client import GraphUnavailableError
 from rag.ingestion.pipeline import IngestionPipeline
+from rag.loaders.registry import get_loader
 from rag.schemas import Chunk
+from rag.vectorstore.base import (
+    DocumentGovernance,
+    apply_governance,
+    resolve_document_governance,
+)
 
 
 class _VectorStore:
@@ -22,9 +29,10 @@ class _VectorStore:
     def __init__(self) -> None:
         self._documents: dict[tuple[str, str], tuple[str, str]] = {}
         self.graph_checksums: dict[str, str | None] = {}
+        self.governance: dict[str, DocumentGovernance] = {}
         self.chunks: list[Chunk] = []
 
-    def get_or_create_document_id(self, source, checksum, dataset_id):
+    def get_or_create_document_id(self, source, checksum, dataset_id, pipeline_fingerprint=None):
         key = (source, dataset_id)
         if key not in self._documents:
             self._documents[key] = (f"doc-{len(self._documents) + 1}", "")
@@ -32,10 +40,27 @@ class _VectorStore:
         doc_id, existing = self._documents[key]
         return doc_id, existing != checksum
 
-    def replace_document_chunks(self, document_id, checksum, chunks):
+    def replace_document_chunks(
+        self, document_id, checksum, chunks, *, governance=None, on_tenant_mismatch="preserve", **_
+    ):
+        effective = resolve_document_governance(
+            document_id,
+            self.governance.get(document_id),
+            governance or DocumentGovernance(),
+            on_tenant_mismatch,
+        )
         key = next(k for k, v in self._documents.items() if v[0] == document_id)
         self._documents[key] = (document_id, checksum)
-        self.chunks = list(chunks)
+        self.governance[document_id] = effective
+        self.chunks = apply_governance(list(chunks), effective)
+        return effective
+
+    def get_document_governance_record(self, document_id):
+        return self.governance.get(document_id)
+
+    def get_document_owner_tenant_id(self, document_id):
+        stored = self.governance.get(document_id)
+        return stored.tenant_id if stored else None
 
     def get_chunks_by_source(self, source, dataset_id, auth=None, limit=None):
         return [c for c in self.chunks if c.metadata.source == source]
@@ -43,8 +68,19 @@ class _VectorStore:
     def get_graph_checksum(self, document_id):
         return self.graph_checksums.get(document_id)
 
+    def get_document_checksums_by_id(self, document_ids, dataset_id):
+        return {
+            doc_id: checksum
+            for (_, ds), (doc_id, checksum) in self._documents.items()
+            if doc_id in document_ids and ds == dataset_id
+        }
+
+    def graph_projection_lock(self, document_id):
+        return nullcontext()
+
     def set_graph_checksum(self, document_id, checksum):
-        self.graph_checksums[document_id] = checksum
+        if self.get_document_checksums_by_id([document_id], "ds").get(document_id) == checksum:
+            self.graph_checksums[document_id] = checksum
 
     def clear_graph_checksums(self, dataset_id):
         self.graph_checksums = {k: None for k in self.graph_checksums}
@@ -68,6 +104,7 @@ class _GraphClient:
         self.healthy = True
         self.fail_write_matching: str | None = None
         self.writes: list[str] = []
+        self.params: list[dict] = []
 
     def health_check(self) -> bool:
         return self.healthy
@@ -76,6 +113,7 @@ class _GraphClient:
         if self.fail_write_matching and self.fail_write_matching in cypher:
             raise GraphUnavailableError("connection lost mid-write")
         self.writes.append(cypher)
+        self.params.append(params or {})
         return {"relationships_deleted": 0, "nodes_deleted": 0}
 
     def projection_runs(self) -> int:
@@ -223,3 +261,126 @@ def test_graph_only_reset_is_rebuilt_on_the_next_ingest(tmp_path: Path):
 
     assert result["changed"] is False
     assert client.projection_runs() == 2
+
+
+def _document_node_tenants(client) -> list[str | None]:
+    return [
+        params.get("tenant_id")
+        for cypher, params in zip(client.writes, client.params, strict=True)
+        if "MERGE (d:Document" in cypher
+    ]
+
+
+def test_late_projection_of_an_older_revision_is_refused(tmp_path: Path):
+    """V1's projection reaching the graph after V2 committed must not replace V2's."""
+    pipeline, store, client = _pipeline()
+    doc = _doc(tmp_path)
+    v1 = pipeline.ingest_file(doc, "ds")
+    document_id = v1["document_id"]
+    v1_checksum = store.get_graph_checksum(document_id)
+    v1_chunks = list(store.chunks)
+    raw_v1 = get_loader(doc).load(doc)
+
+    doc.write_text("Document Service now depends on Redis.", encoding="utf-8")
+    pipeline.ingest_file(doc, "ds")
+    v2_checksum = store.get_graph_checksum(document_id)
+    writes_before = len(client.writes)
+
+    stats = pipeline._run_graph_extraction(raw_v1, document_id, "ds", None, v1_checksum, v1_chunks)
+
+    assert stats is None
+    assert len(client.writes) == writes_before
+    assert store.get_graph_checksum(document_id) == v2_checksum != v1_checksum
+
+
+def test_graph_checksum_is_not_advanced_for_a_revision_that_is_no_longer_current(tmp_path):
+    """A projection that completes after a newer commit leaves the newer revision unprojected."""
+    pipeline, store, client = _pipeline()
+    doc = _doc(tmp_path)
+    document_id = pipeline.ingest_file(doc, "ds")["document_id"]
+    old_checksum = store.get_graph_checksum(document_id)
+
+    doc.write_text("Changed content.", encoding="utf-8")
+    client.healthy = False
+    pipeline.ingest_file(doc, "ds")
+    store.set_graph_checksum(document_id, "stale-revision-checksum")
+
+    assert store.get_graph_checksum(document_id) == old_checksum
+
+
+def test_repair_uses_the_stored_owner_not_the_requesting_caller(tmp_path: Path):
+    """A privileged re-upload of identical bytes repairs the graph under the stored tenant."""
+    from rag.ingestion.governance import IngestCallerContext
+
+    pipeline, store, client = _pipeline()
+    client.healthy = False
+    doc = _doc(tmp_path)
+    pipeline.ingest_file(doc, "ds", caller=IngestCallerContext(tenant_id="tenant_a"))
+    client.healthy = True
+
+    support = IngestCallerContext(tenant_id="support_tenant", is_privileged=True)
+    assert pipeline.ingest_file(doc, "ds", caller=support)["changed"] is False
+
+    assert _document_node_tenants(client) == ["tenant_a"]
+
+
+def test_scheduler_repairs_a_projection_lost_to_a_graph_outage(tmp_path: Path):
+    """With graph extraction active the scheduler never skips loading, so repair runs."""
+    from rag.config import ScanSourceConfig, ScheduledScanConfig
+    from rag.ingestion.scheduler import scan_source
+
+    pipeline, store, client = _pipeline()
+    assert pipeline.checksum_is_file_digest is False
+    store.get_document_checksums = lambda dataset_id: {
+        source: checksum for (source, _), (_, checksum) in store._documents.items()
+    }
+    root = tmp_path / "kb"
+    root.mkdir()
+    (root / "doc.md").write_text("Document Service depends on PostgreSQL.", encoding="utf-8")
+    source = ScanSourceConfig(path=str(root), dataset_id="ds")
+    scan_config = ScheduledScanConfig(
+        enabled=True, state_dir=str(tmp_path / "state"), settle_seconds=0
+    )
+
+    client.healthy = False
+    scan_source(pipeline, source, scan_config, [".md"])
+    (document_id,) = {doc_id for doc_id, _ in store._documents.values()}
+    assert store.get_graph_checksum(document_id) is None
+
+    client.healthy = True
+    report = scan_source(pipeline, source, scan_config, [".md"])
+
+    assert report.unchanged == 1
+    assert store.get_graph_checksum(document_id) is not None
+
+
+def test_callerless_reingest_projects_the_recorded_owner(tmp_path: Path):
+    """A CLI re-ingest of changed bytes projects the document under its recorded tenant."""
+    from rag.ingestion.governance import IngestCallerContext
+
+    pipeline, store, client = _pipeline()
+    doc = _doc(tmp_path)
+    pipeline.ingest_file(doc, "ds", caller=IngestCallerContext(tenant_id="tenant_a"))
+
+    doc.write_text("Document Service now depends on Redis.", encoding="utf-8")
+    assert pipeline.ingest_file(doc, "ds")["changed"] is True
+
+    assert _document_node_tenants(client) == ["tenant_a", "tenant_a"]
+
+
+def test_projection_reads_governance_changed_by_the_admin_operation(tmp_path: Path):
+    """After an administrative change the next repair projects the new owner, not the request's."""
+    from rag.ingestion.governance import IngestCallerContext
+    from rag.vectorstore.base import DocumentGovernance
+
+    pipeline, store, client = _pipeline()
+    doc = _doc(tmp_path)
+    document_id = pipeline.ingest_file(doc, "ds", caller=IngestCallerContext(tenant_id="tenant_a"))[
+        "document_id"
+    ]
+    store.governance[document_id] = DocumentGovernance(tenant_id="tenant_b")
+    store.graph_checksums[document_id] = None
+
+    pipeline.ingest_file(doc, "ds")
+
+    assert _document_node_tenants(client) == ["tenant_a", "tenant_b"]

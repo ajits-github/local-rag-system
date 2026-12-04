@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from collections.abc import Iterator
@@ -16,9 +17,21 @@ from psycopg2.extensions import connection as PgConnection
 from psycopg2.pool import ThreadedConnectionPool
 from rank_bm25 import BM25Okapi
 
+from rag.audit import log_audit_event
 from rag.retrieval.authorization import AuthorizationContext
 from rag.schemas import Chunk, ChunkMetadata, DocumentVersionInfo, SearchResult
-from rag.vectorstore.base import ALLOWED_FILTER_FIELDS, VectorStore
+from rag.vectorstore.base import (
+    ALLOWED_FILTER_FIELDS,
+    GOVERNANCE_FIELDS,
+    DocumentGovernance,
+    TenantMismatchPolicy,
+    VectorStore,
+    apply_governance,
+    resolve_document_governance,
+)
+
+GOVERNANCE_AUDIT_TABLE = "document_governance_audit"
+
 
 _DISTANCE_OPERATORS = {"cosine": "<=>", "l2": "<->", "inner_product": "<#>"}
 _TOKEN_RE = re.compile(r"\w+")
@@ -498,7 +511,11 @@ class PgVectorStore(VectorStore):
             return False
 
     def get_or_create_document_id(
-        self, source: str, checksum: str, dataset_id: str
+        self,
+        source: str,
+        checksum: str,
+        dataset_id: str,
+        pipeline_fingerprint: str | None = None,
     ) -> tuple[str, bool]:
         """See `VectorStore.get_or_create_document_id`.
 
@@ -529,13 +546,14 @@ class PgVectorStore(VectorStore):
                          created_at, last_modified)
                         VALUES (%s, %s, %s, %s, %s, %s)
                         ON CONFLICT (source, dataset_id) DO NOTHING
-                        RETURNING document_id, checksum""",
+                        RETURNING document_id, checksum, pipeline_fingerprint""",
                     (candidate_id, source, dataset_id, _PENDING_CHECKSUM, now, now),
                 )
                 row = cur.fetchone()
                 if row is None:
                     cur.execute(
-                        f"""SELECT document_id, checksum FROM {self._documents_table}
+                        f"""SELECT document_id, checksum, pipeline_fingerprint
+                            FROM {self._documents_table}
                             WHERE source = %s AND dataset_id = %s""",
                         (source, dataset_id),
                     )
@@ -549,22 +567,119 @@ class PgVectorStore(VectorStore):
                     f"documents row for (source={source!r}, dataset_id={dataset_id!r}) "
                     "vanished between the conflicting INSERT and the fallback SELECT"
                 )
-                document_id, existing_checksum = row
-                changed = existing_checksum != checksum
+                document_id, existing_checksum, existing_fingerprint = row
+                changed = existing_checksum != checksum or (
+                    pipeline_fingerprint is not None
+                    and existing_fingerprint != pipeline_fingerprint
+                )
                 return str(document_id), changed
+
+    def _stored_governance(self, cur: Any, document_id: str) -> DocumentGovernance | None:
+        """Read the recorded governance, falling back to the first chunk for unbackfilled rows."""
+        cur.execute(
+            f"""SELECT d.governance_recorded, d.owner_tenant_id, d.allowed_roles,
+                    d.classification, c.document_id IS NOT NULL,
+                    c.tenant_id, c.allowed_roles, c.classification
+                FROM {self._documents_table} d
+                LEFT JOIN LATERAL (
+                    SELECT document_id, tenant_id, allowed_roles, classification
+                    FROM {self._chunks_table}
+                    WHERE document_id = d.document_id
+                    ORDER BY chunk_index LIMIT 1
+                ) c ON TRUE
+                WHERE d.document_id = %s""",
+            (document_id,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return None
+        recorded, owner, roles, classification, has_chunk, c_owner, c_roles, c_class = row
+        if recorded:
+            return DocumentGovernance(
+                tenant_id=owner, allowed_roles=roles, classification=classification
+            )
+        if has_chunk:
+            return DocumentGovernance(
+                tenant_id=c_owner, allowed_roles=c_roles, classification=c_class
+            )
+        return DocumentGovernance(tenant_id=owner) if owner is not None else None
 
     def get_document_owner_tenant_id(self, document_id: str) -> str | None:
         """See `VectorStore.get_document_owner_tenant_id`."""
+        stored = self.get_document_governance_record(document_id)
+        return stored.tenant_id if stored is not None else None
+
+    def get_document_governance_record(self, document_id: str) -> DocumentGovernance | None:
+        """See `VectorStore.get_document_governance_record`."""
         with self._connection() as conn:
             with conn, conn.cursor() as cur:
+                return self._stored_governance(cur, document_id)
+
+    def set_document_governance(
+        self, document_id: str, governance: DocumentGovernance, *, actor: str, reason: str
+    ) -> tuple[DocumentGovernance | None, DocumentGovernance]:
+        """See `VectorStore.set_document_governance`.
+
+        Holds the document's graph projection lock, so an in-flight
+        projection finishes first and cannot certify the old governance
+        after the change.
+        """
+        if not actor.strip() or not reason.strip():
+            raise ValueError("actor and reason are required for a governance change")
+        with self.graph_projection_lock(document_id), self._connection() as conn:
+            with conn, conn.cursor() as cur:
                 cur.execute(
-                    f"""SELECT tenant_id FROM {self._chunks_table}
-                        WHERE document_id = %s AND tenant_id IS NOT NULL
-                        LIMIT 1""",
+                    f"SELECT 1 FROM {self._documents_table} WHERE document_id = %s FOR UPDATE",
                     (document_id,),
                 )
-                row = cur.fetchone()
-                return row[0] if row else None
+                if cur.fetchone() is None:
+                    raise KeyError(document_id)
+                previous = self._stored_governance(cur, document_id)
+                cur.execute(
+                    f"""UPDATE {self._documents_table}
+                        SET owner_tenant_id = %s, allowed_roles = %s, classification = %s,
+                            governance_recorded = TRUE, graph_checksum = NULL
+                        WHERE document_id = %s""",
+                    (
+                        governance.tenant_id,
+                        governance.allowed_roles,
+                        governance.classification,
+                        document_id,
+                    ),
+                )
+                cur.execute(
+                    f"""UPDATE {self._chunks_table}
+                        SET tenant_id = %s, allowed_roles = %s, classification = %s
+                        WHERE document_id = %s""",
+                    (
+                        governance.tenant_id,
+                        governance.allowed_roles,
+                        governance.classification,
+                        document_id,
+                    ),
+                )
+                cur.execute(
+                    f"""INSERT INTO {GOVERNANCE_AUDIT_TABLE}
+                        (document_id, actor, reason, previous, new)
+                        VALUES (%s, %s, %s, %s, %s)""",
+                    (
+                        document_id,
+                        actor,
+                        reason,
+                        json.dumps(previous.model_dump()) if previous else None,
+                        json.dumps(governance.model_dump()),
+                    ),
+                )
+        log_audit_event(
+            "document_governance_changed",
+            document_id=document_id,
+            changed_fields=[
+                f
+                for f in GOVERNANCE_FIELDS
+                if previous is None or getattr(previous, f) != getattr(governance, f)
+            ],
+        )
+        return previous, governance
 
     def delete_chunks_by_document_id(self, document_id: str) -> None:
         """See `VectorStore.delete_chunks_by_document_id`."""
@@ -575,7 +690,16 @@ class PgVectorStore(VectorStore):
                     (document_id,),
                 )
 
-    def replace_document_chunks(self, document_id: str, checksum: str, chunks: list[Chunk]) -> None:
+    def replace_document_chunks(
+        self,
+        document_id: str,
+        checksum: str,
+        chunks: list[Chunk],
+        *,
+        pipeline_fingerprint: str | None = None,
+        governance: DocumentGovernance | None = None,
+        on_tenant_mismatch: TenantMismatchPolicy = "preserve",
+    ) -> DocumentGovernance:
         """See `VectorStore.replace_document_chunks`.
 
         Commits the document's checksum, deletes its old chunks, and
@@ -600,15 +724,44 @@ class PgVectorStore(VectorStore):
         `get_or_create_document_id` call correctly reports `changed=True`
         again and the write is retried, rather than being silently and
         permanently skipped.
+
+        The `documents` row is locked first (`FOR UPDATE`), so concurrent
+        replacements of one document serialize, and governance is resolved
+        against what the previous writer committed.
         """
         now = datetime.now(UTC)
+        if governance is None:
+            first = chunks[0].metadata if chunks else None
+            governance = DocumentGovernance(
+                tenant_id=first.tenant_id if first else None,
+                allowed_roles=first.allowed_roles if first else None,
+                classification=first.classification if first else None,
+            )
         with self._connection() as conn:
             with conn, conn.cursor() as cur:
                 cur.execute(
+                    f"SELECT 1 FROM {self._documents_table} WHERE document_id = %s FOR UPDATE",
+                    (document_id,),
+                )
+                stored = self._stored_governance(cur, document_id)
+                effective = resolve_document_governance(
+                    document_id, stored, governance, on_tenant_mismatch
+                )
+                cur.execute(
                     f"""UPDATE {self._documents_table}
-                        SET checksum = %s, last_modified = %s
+                        SET checksum = %s, last_modified = %s, pipeline_fingerprint = %s,
+                            owner_tenant_id = %s, allowed_roles = %s, classification = %s,
+                            governance_recorded = TRUE
                         WHERE document_id = %s""",
-                    (checksum, now, document_id),
+                    (
+                        checksum,
+                        now,
+                        pipeline_fingerprint,
+                        effective.tenant_id,
+                        effective.allowed_roles,
+                        effective.classification,
+                        document_id,
+                    ),
                 )
                 cur.execute(
                     f"DELETE FROM {self._chunks_table} WHERE document_id = %s",
@@ -618,8 +771,16 @@ class PgVectorStore(VectorStore):
                     psycopg2.extras.execute_values(
                         cur,
                         _INSERT_CHUNKS_SQL_TEMPLATE.format(chunks_table=self._chunks_table),
-                        _chunk_rows(chunks),
+                        _chunk_rows(apply_governance(chunks, effective)),
                     )
+        preserved = [
+            f for f in GOVERNANCE_FIELDS if getattr(governance, f) != getattr(effective, f)
+        ]
+        if preserved:
+            log_audit_event(
+                "ingest_governance_preserved", document_id=document_id, preserved_fields=preserved
+            )
+        return effective
 
     def delete_document(self, document_id: str) -> None:
         """See `VectorStore.delete_document`."""
@@ -746,9 +907,44 @@ class PgVectorStore(VectorStore):
             with conn, conn.cursor() as cur:
                 cur.execute(
                     f"UPDATE {self._documents_table} SET graph_checksum = %s "
-                    "WHERE document_id = %s",
-                    (checksum, document_id),
+                    "WHERE document_id = %s AND checksum = %s",
+                    (checksum, document_id, checksum),
                 )
+
+    @contextmanager
+    def graph_projection_lock(self, document_id: str) -> Iterator[None]:
+        """See `VectorStore.graph_projection_lock`.
+
+        A session-level Postgres advisory lock on a dedicated pooled
+        connection. If unlocking fails, the connection is closed instead of
+        returned, which also releases the lock.
+        """
+        key = f"graph-projection:{document_id}"
+        conn = self._pool.getconn()
+        healthy = False
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (key,))
+            conn.commit()
+            try:
+                yield
+            finally:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (key,))
+                conn.commit()
+                healthy = True
+        finally:
+            self._pool.putconn(conn, close=not healthy)
+
+    def get_document_pipeline_fingerprints(self, dataset_id: str) -> dict[str, str | None]:
+        """See `VectorStore.get_document_pipeline_fingerprints`."""
+        with self._connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"SELECT source, pipeline_fingerprint FROM {self._documents_table} "
+                "WHERE dataset_id = %s",
+                (dataset_id,),
+            )
+            return dict(cur.fetchall())
 
     def clear_graph_checksums(self, dataset_id: str) -> None:
         """See `VectorStore.clear_graph_checksums`."""

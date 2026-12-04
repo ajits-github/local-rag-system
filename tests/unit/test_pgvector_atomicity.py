@@ -63,6 +63,10 @@ class _FaultCursor:
         elif keyword == "INSERT_CHUNKS":
             self._conn.pending_chunk_count = len(params)  # type: ignore[arg-type]
 
+    def fetchone(self) -> None:
+        """No governance recorded: every SELECT reads no row."""
+        return None
+
 
 class _FaultConnection:
     """Connection stand-in that models real commit/rollback semantics.

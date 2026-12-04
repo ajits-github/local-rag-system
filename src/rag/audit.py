@@ -57,6 +57,8 @@ AuthEventType = Literal[
     "database_integrity_violation",
     "invalid_filter_field_rejected",
     "context_budget_exceeded",
+    "ingest_governance_preserved",
+    "document_governance_changed",
 ]
 
 

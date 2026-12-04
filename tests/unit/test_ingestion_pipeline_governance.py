@@ -16,6 +16,11 @@ from rag.config import load_config
 from rag.ingestion.governance import IngestCallerContext, IngestGovernanceError
 from rag.ingestion.pipeline import IngestionPipeline
 from rag.schemas import Chunk
+from rag.vectorstore.base import (
+    DocumentGovernance,
+    apply_governance,
+    resolve_document_governance,
+)
 
 
 class _RecordingVectorStore:
@@ -33,7 +38,9 @@ class _RecordingVectorStore:
     def health_check(self) -> bool:
         return True
 
-    def get_or_create_document_id(self, source: str, checksum: str, dataset_id: str):
+    def get_or_create_document_id(
+        self, source: str, checksum: str, dataset_id: str, pipeline_fingerprint=None
+    ):
         if self._fixed_document_id is not None:
             return self._fixed_document_id, True
         self._next_id += 1
@@ -41,6 +48,10 @@ class _RecordingVectorStore:
 
     def get_document_owner_tenant_id(self, document_id: str) -> str | None:
         return self.owner_tenant_by_document_id.get(document_id)
+
+    def get_document_governance_record(self, document_id: str) -> DocumentGovernance | None:
+        owner = self.owner_tenant_by_document_id.get(document_id)
+        return DocumentGovernance(tenant_id=owner) if owner is not None else None
 
     def delete_chunks_by_document_id(self, document_id: str) -> None:
         self.written_chunks = [
@@ -50,10 +61,26 @@ class _RecordingVectorStore:
     def add_chunks(self, chunks: list[Chunk]) -> None:
         self.written_chunks.extend(chunks)
 
-    def replace_document_chunks(self, document_id: str, checksum: str, chunks: list[Chunk]) -> None:
-        """Delete `document_id`'s old chunks, then record the new ones (test double: non-atomic)."""
+    def replace_document_chunks(
+        self,
+        document_id: str,
+        checksum: str,
+        chunks: list[Chunk],
+        *,
+        governance: DocumentGovernance | None = None,
+        on_tenant_mismatch: str = "preserve",
+        **_kwargs,
+    ) -> DocumentGovernance:
+        """Resolve governance like `PgVectorStore`, then replace the chunks (non-atomic)."""
+        effective = resolve_document_governance(
+            document_id,
+            self.get_document_governance_record(document_id),
+            governance or DocumentGovernance(),
+            on_tenant_mismatch,
+        )
         self.delete_chunks_by_document_id(document_id)
-        self.add_chunks(chunks)
+        self.add_chunks(apply_governance(chunks, effective))
+        return effective
 
 
 class _FakeEmbedder:
@@ -170,8 +197,8 @@ def test_non_privileged_caller_cannot_replace_a_document_already_owned_by_anothe
     assert vectorstore.written_chunks == []
 
 
-def test_privileged_caller_may_replace_a_document_owned_by_another_tenant(tmp_path: Path):
-    """A cross-tenant support role may still knowingly replace another tenant's document."""
+def test_privileged_caller_replaces_content_but_keeps_the_owner(tmp_path: Path):
+    """A support role may update another tenant's document; ownership stays with that tenant."""
     path = tmp_path / "report.md"
     path.write_text("Support-authored replacement content.", encoding="utf-8")
 
@@ -183,7 +210,8 @@ def test_privileged_caller_may_replace_a_document_owned_by_another_tenant(tmp_pa
     pipeline.ingest_file(path, "shared-dataset", caller=caller)
 
     assert len(vectorstore.written_chunks) > 0
-    assert all(c.metadata.tenant_id == "techfusion_support" for c in vectorstore.written_chunks)
+    assert all(c.metadata.tenant_id == "tenant_alpha" for c in vectorstore.written_chunks)
+    assert all("Support-authored" in c.content for c in vectorstore.written_chunks)
 
 
 def test_no_caller_preserves_pre_fix_behavior(tmp_path: Path):

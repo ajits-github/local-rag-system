@@ -25,6 +25,8 @@ class FakePipeline:
         self.ingest_calls: list[dict] = []
         self.delete_calls: list[set[str]] = []
         self.checksum_is_file_digest = digest_mode
+        self.pipeline_fingerprint = "fp-current"
+        self.fingerprints: dict[str, str] = {}
         self._fail_on = fail_on
         self.vectorstore = self
         self.on_ingest = None
@@ -32,6 +34,12 @@ class FakePipeline:
     def get_document_checksums(self, dataset_id: str) -> dict[str, str]:
         """Return a copy of the in-memory checksum table."""
         return dict(self.db)
+
+    def get_document_pipeline_fingerprints(self, dataset_id: str) -> dict[str, str]:
+        """Return each stored document's fingerprint; ingestion records the current one."""
+        return {
+            source: self.fingerprints.get(source, self.pipeline_fingerprint) for source in self.db
+        }
 
     def ingest_file(self, path, dataset_id, category=None, caller=None, source_override=None):
         """Record the call and store the file's digest, failing for configured names."""
@@ -368,3 +376,77 @@ def test_database_failure_reports_error_and_releases_the_lock(root, tmp_path):
     report = _scan(pipeline, root, tmp_path)
     assert report.status == "error" and pipeline.delete_calls == []
     assert list((tmp_path / "state").glob("*.lock")) == []
+
+
+def test_finished_scan_never_deletes_a_lock_another_scanner_took_over(root, tmp_path):
+    """A stalled owner A, a takeover by B, then A finishing must leave B's lock in place.
+
+    Otherwise a third scanner C could start while B is still running.
+    """
+    pipeline = FakePipeline()
+    source = ScanSourceConfig(path=str(root), dataset_id="ds")
+    lock = tmp_path / "state" / f"{scheduler._source_key(source)}.lock"
+    tokens: dict[str, object] = {}
+
+    def stall_then_lose_the_lock():
+        if "b" in tokens:
+            return
+        old = time.time() - 7200
+        os.utime(lock, (old, old))
+        tokens["b"] = scheduler._acquire_lock_file(lock, 60)
+
+    pipeline.on_ingest = stall_then_lose_the_lock
+    report_a = _scan(pipeline, root, tmp_path, source=source, lock_stale_seconds=60)
+
+    assert report_a.status == "completed"
+    assert tokens["b"]
+    assert lock.exists()
+    assert not scheduler._acquire_lock_file(lock, 60)
+    scheduler._release_lock_file(lock, tokens["b"])
+    assert not lock.exists()
+
+
+def test_release_with_a_foreign_token_keeps_the_lock(tmp_path):
+    """Only the token that created a lock can remove it."""
+    lock = tmp_path / "scan.lock"
+    owner = scheduler._acquire_lock_file(lock, 60)
+
+    scheduler._release_lock_file(lock, "someone-else")
+
+    assert owner and lock.exists()
+
+
+def test_stale_lock_replaced_after_inspection_is_put_back(tmp_path, monkeypatch):
+    """A contender that inspected a stale lock never removes a fresh one created meanwhile."""
+    lock = tmp_path / "scan.lock"
+    lock.write_text('{"token": "dead"}', encoding="utf-8")
+    old = time.time() - 7200
+    os.utime(lock, (old, old))
+    real_lock_token = scheduler._lock_token
+    swapped = []
+
+    def token_then_new_owner(path):
+        token = real_lock_token(path)
+        if not swapped:
+            swapped.append(True)
+            lock.write_text('{"token": "fresh-owner"}', encoding="utf-8")
+        return token
+
+    monkeypatch.setattr(scheduler, "_lock_token", token_then_new_owner)
+
+    assert scheduler._acquire_lock_file(lock, 60) is None
+    monkeypatch.setattr(scheduler, "_lock_token", real_lock_token)
+    assert scheduler._lock_token(lock) == "fresh-owner"
+
+
+def test_document_built_with_another_pipeline_fingerprint_is_reingested(root, tmp_path):
+    """A checksum match is not enough to skip a document built under old processing settings."""
+    pipeline = FakePipeline()
+    _scan(pipeline, root, tmp_path)
+    stale = next(iter(pipeline.db))
+    pipeline.fingerprints[stale] = "fp-from-an-older-embedding-model"
+    pipeline.ingest_calls.clear()
+
+    _scan(pipeline, root, tmp_path)
+
+    assert [c["source"] for c in pipeline.ingest_calls] == [stale]

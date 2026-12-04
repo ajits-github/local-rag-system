@@ -80,7 +80,9 @@ class FakeVectorStore:
         """Report healthy, always."""
         return True
 
-    def get_or_create_document_id(self, source: str, checksum: str, dataset_id: str):
+    def get_or_create_document_id(
+        self, source: str, checksum: str, dataset_id: str, pipeline_fingerprint=None
+    ):
         """Unused by RetrievalPipeline; not exercised by these tests."""
         raise NotImplementedError
 
