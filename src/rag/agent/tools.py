@@ -219,6 +219,7 @@ def get_latest_document(
         tenant_id=effective_auth.tenant_id
         if effective_auth and effective_auth.acl_enforced
         else None,
+        view_tenant_id=pipeline.freshness_view_tenant(effective_auth),
     )
     chunks = _fetch_by_source(
         vectorstore, resolved_source, dataset_id, effective_auth, max_chunks_hard_ceiling

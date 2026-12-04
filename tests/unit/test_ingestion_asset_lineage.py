@@ -28,7 +28,9 @@ class _VectorStore:
         self._documents: dict[tuple[str, str], tuple[str, str]] = {}
         self.cached_source_paths: list[str] = []
 
-    def get_or_create_document_id(self, source: str, checksum: str, dataset_id: str):
+    def get_or_create_document_id(
+        self, source: str, checksum: str, dataset_id: str, pipeline_fingerprint=None
+    ):
         key = (source, dataset_id)
         if key not in self._documents:
             self._documents[key] = (f"doc-{len(self._documents) + 1}", "")
@@ -36,7 +38,9 @@ class _VectorStore:
         doc_id, existing = self._documents[key]
         return doc_id, existing != checksum
 
-    def replace_document_chunks(self, document_id: str, checksum: str, chunks: list[Chunk]):
+    def replace_document_chunks(
+        self, document_id: str, checksum: str, chunks: list[Chunk], **_kwargs
+    ):
         key = next(k for k, v in self._documents.items() if v[0] == document_id)
         self._documents[key] = (document_id, checksum)
 

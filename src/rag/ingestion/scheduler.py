@@ -16,6 +16,7 @@ import os
 import sys
 import threading
 import time
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -113,25 +114,80 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _acquire_lock_file(path: Path, stale_seconds: int) -> bool:
-    """Create `path` exclusively; take over a lock older than `stale_seconds` once."""
+def _lock_token(path: Path) -> str | None:
+    """Return the owner token recorded in a lock file, or `None` if unreadable."""
+    try:
+        token = json.loads(path.read_text(encoding="utf-8")).get("token")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return token if isinstance(token, str) else None
+
+
+def _break_stale_lock(path: Path, stale_seconds: int) -> bool:
+    """Remove `path` if it is older than `stale_seconds`; return whether creation may be retried.
+
+    The lock is first renamed to a unique name, so only one contender can
+    remove it. If the renamed file is not the stale lock that was inspected
+    (a new owner created a lock in between), it is put back untouched.
+    """
+    try:
+        age = time.time() - path.stat().st_mtime
+    except FileNotFoundError:
+        return True
+    if age <= stale_seconds:
+        return False
+    observed = _lock_token(path)
+    moved = path.with_name(f"{path.name}.stale-{uuid.uuid4().hex}")
+    try:
+        os.replace(path, moved)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if _lock_token(moved) != observed:
+        try:
+            os.link(moved, path)
+        except OSError:
+            logger.warning("ingestion_scan_lock_restore_failed", extra={"lock": str(path)})
+        moved.unlink(missing_ok=True)
+        return False
+    logger.warning("ingestion_scan_stale_lock_removed", extra={"lock": str(path)})
+    moved.unlink(missing_ok=True)
+    return True
+
+
+def _acquire_lock_file(path: Path, stale_seconds: int) -> str | None:
+    """Create `path` exclusively and return its owner token, or `None` if it is held.
+
+    A lock older than `stale_seconds` is taken over once (see `_break_stale_lock`).
+    """
+    token = uuid.uuid4().hex
     for attempt in range(2):
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
-            try:
-                age = time.time() - path.stat().st_mtime
-            except FileNotFoundError:
+            if attempt == 0 and _break_stale_lock(path, stale_seconds):
                 continue
-            if attempt == 0 and age > stale_seconds:
-                logger.warning("ingestion_scan_stale_lock_removed", extra={"lock": str(path)})
-                path.unlink(missing_ok=True)
-                continue
-            return False
+            return None
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump({"pid": os.getpid(), "acquired_at": datetime.now(UTC).isoformat()}, handle)
-        return True
-    return False
+            json.dump(
+                {
+                    "pid": os.getpid(),
+                    "acquired_at": datetime.now(UTC).isoformat(),
+                    "token": token,
+                },
+                handle,
+            )
+        return token
+    return None
+
+
+def _release_lock_file(path: Path, token: str) -> None:
+    """Delete `path` only if it still carries `token`, so a taken-over lock is left alone."""
+    if _lock_token(path) != token:
+        logger.warning("ingestion_scan_lock_lost", extra={"lock": str(path)})
+        return
+    path.unlink(missing_ok=True)
 
 
 def _touch(path: Path) -> None:
@@ -226,7 +282,8 @@ def scan_source(
         return _finish(report.model_copy(update={"status": "locked"}), started)
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
-        if not _acquire_lock_file(lock_path, scan_config.lock_stale_seconds):
+        lock_token = _acquire_lock_file(lock_path, scan_config.lock_stale_seconds)
+        if lock_token is None:
             return _finish(report.model_copy(update={"status": "locked"}), started)
         try:
             report = _scan_locked(
@@ -238,7 +295,7 @@ def scan_source(
                 update={"status": "error", "errors": [*report.errors, f"{type(exc).__name__}"]}
             )
         finally:
-            lock_path.unlink(missing_ok=True)
+            _release_lock_file(lock_path, lock_token)
     finally:
         process_lock.release()
     return _finish(report, started)
@@ -288,6 +345,18 @@ def _scan_locked(
     manifest_path = Path(scan_config.state_dir) / f"{_source_key(source)}.json"
     manifest = _load_manifest(manifest_path)
     db_checksums = pipeline.vectorstore.get_document_checksums(source.dataset_id)
+    # Only a document built with the current processing configuration may skip loading.
+    reusable = (
+        {
+            s
+            for s, fingerprint in pipeline.vectorstore.get_document_pipeline_fingerprints(
+                source.dataset_id
+            ).items()
+            if fingerprint == pipeline.pipeline_fingerprint
+        }
+        if pipeline.checksum_is_file_digest
+        else set()
+    )
     existing_under_root = {s for s in db_checksums if _source_is_under_root(s, root)}
     # Reuse an earlier spelling of the same file, so identity never churns.
     spelling_by_resolved = {resolved_source_path(s): s for s in existing_under_root}
@@ -318,6 +387,7 @@ def _scan_locked(
                 db_checksums,
                 manifest,
                 clock,
+                reusable=persisted in reusable,
             )
         except Exception as exc:
             counts["failed"] += 1
@@ -383,8 +453,14 @@ def _process_file(
     db_checksums: dict[str, str],
     manifest: dict[str, FileState],
     clock: Any,
+    *,
+    reusable: bool = False,
 ) -> tuple[str, FileState | None]:
-    """Classify and, when needed, ingest one file; returns its outcome and new state."""
+    """Classify and, when needed, ingest one file; returns its outcome and new state.
+
+    `reusable` says the stored document was built with the current pipeline
+    fingerprint, the precondition for skipping it on a checksum match.
+    """
     stat = file_path.stat()
     # `settle_seconds == 0` disables the window; a fresh mtime can sit just ahead of `clock()`.
     if scan_config.settle_seconds > 0 and clock() - stat.st_mtime < scan_config.settle_seconds:
@@ -392,7 +468,7 @@ def _process_file(
     stored = db_checksums.get(persisted_source)
     hint = manifest.get(persisted_source)
     if (
-        pipeline.checksum_is_file_digest
+        reusable
         and hint is not None
         and stored == hint.sha256
         and (hint.size, hint.mtime_ns, hint.ino) == (stat.st_size, stat.st_mtime_ns, stat.st_ino)
@@ -400,7 +476,7 @@ def _process_file(
         return "unchanged", hint
     digest = _file_sha256(file_path)
     state = FileState(size=stat.st_size, mtime_ns=stat.st_mtime_ns, ino=stat.st_ino, sha256=digest)
-    if pipeline.checksum_is_file_digest and stored == digest:
+    if reusable and stored == digest:
         return "unchanged", state
     result = pipeline.ingest_file(
         file_path,

@@ -74,7 +74,8 @@ def verify_jwt(token: str, config: AppConfig) -> VerifiedIdentity:
     Verifies signature, expiration, issuer (if configured), audience (if
     configured), and presence of every claim in
     `config.security.auth.jwt.required_claims`, rejecting a token missing
-    any of them.
+    any of them. `exp` is always required, whatever `required_claims` says,
+    so a correctly signed token can never be valid indefinitely.
 
     Parameters
     ----------
@@ -105,7 +106,7 @@ def verify_jwt(token: str, config: AppConfig) -> VerifiedIdentity:
             issuer=jwt_config.issuer,
             audience=jwt_config.audience,
             leeway=jwt_config.leeway_seconds,
-            options={"require": list(jwt_config.required_claims)},
+            options={"require": sorted({*jwt_config.required_claims, "exp"})},
         )
     except jwt.ExpiredSignatureError as exc:
         raise AuthenticationError("expired") from exc

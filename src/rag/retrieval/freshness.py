@@ -21,11 +21,17 @@ Historical queries (`as_of` set) ignore `status`: the member with the latest
 `effective_from <= as_of` wins, members without `effective_from` are never
 excluded, and ties break by `document_id`. Families form only via
 `supersedes_source` links and never span two tenants or two datasets.
+
+A shared (`tenant_id=None`) document can be linked to by several tenants'
+successors. Such a family is resolved per tenant view (that tenant's
+members plus the shared ones), so one tenant's successor never hides
+another tenant's current version or the shared base (see `_tenant_views`).
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from datetime import date
 
 from rag.path_matching import path_parts, source_matches_relevant
@@ -111,6 +117,57 @@ def _older_by_newer(links: list[_Link]) -> dict[str, set[str]]:
     for newer, older in links:
         adjacency.setdefault(newer, set()).add(older)
     return adjacency
+
+
+def _tenant_views(
+    family: list[DocumentVersionInfo], view_tenant_id: str | None
+) -> list[list[DocumentVersionInfo]]:
+    """Split `family` into the tenant views it must be resolved in.
+
+    With `view_tenant_id` set (a caller restricted to one tenant), the only
+    view is that tenant's members plus shared members. Without it (an
+    unrestricted or cross-tenant caller), a family spanning several tenants
+    gets one view per tenant; a single-tenant family is its own view.
+    """
+    tenants = sorted({v.tenant_id for v in family if v.tenant_id is not None})
+    if view_tenant_id is not None:
+        if any(t != view_tenant_id for t in tenants):
+            return [[v for v in family if v.tenant_id in (view_tenant_id, None)]]
+        return [family]
+    if len(tenants) <= 1:
+        return [family]
+    return [[v for v in family if v.tenant_id in (t, None)] for t in tenants]
+
+
+def _excluded_in_views(
+    family: list[DocumentVersionInfo],
+    links: list[_Link],
+    view_tenant_id: str | None,
+    resolve: Callable[[list[DocumentVersionInfo], list[_Link]], set[str]],
+) -> set[str]:
+    """Apply `resolve` within each tenant view of `family`; combine conservatively.
+
+    A document is excluded only if every view containing it excludes it.
+    Members outside every view (other tenants, for a single-tenant caller)
+    are never excluded here; authorization already hides them.
+    """
+    views = _tenant_views(family, view_tenant_id)
+    if len(views) == 1 and len(views[0]) == len(family):
+        return resolve(family, links)
+    excluded_by_view: list[tuple[set[str], set[str]]] = []
+    for view in views:
+        ids = {v.document_id for v in view}
+        view_links = [(a, b) for a, b in links if a in ids and b in ids]
+        excluded: set[str] = set()
+        for sub_family in _build_families(view, view_links):
+            excluded |= resolve(sub_family, view_links)
+        excluded_by_view.append((ids, excluded))
+    result: set[str] = set()
+    for v in family:
+        containing = [excluded for ids, excluded in excluded_by_view if v.document_id in ids]
+        if containing and all(v.document_id in excluded for excluded in containing):
+            result.add(v.document_id)
+    return result
 
 
 def _is_active(version: DocumentVersionInfo) -> bool:
@@ -215,6 +272,7 @@ def resolve_current_document_source(
     as_of: date | None = None,
     include_superseded: bool = False,
     tenant_id: str | None = None,
+    view_tenant_id: str | None = None,
 ) -> str:
     """Resolve any family member's `source` to its currently-effective member's `source`.
 
@@ -241,6 +299,8 @@ def resolve_current_document_source(
     tenant_id : str | None, optional
         The caller's tenant, used only to disambiguate a `source` that
         suffix-matches documents of several tenants.
+    view_tenant_id : str | None, optional
+        Same semantics as `resolve_excluded_document_ids`.
 
     Returns
     -------
@@ -264,14 +324,23 @@ def resolve_current_document_source(
     if family is None:
         return matched.source
 
+    issues: dict[str, list[str]] = {}
     if as_of is not None:
-        excluded_ids = _excluded_for_as_of(family, as_of)
+        excluded_ids = _excluded_in_views(
+            family, links, view_tenant_id, lambda f, _links: _excluded_for_as_of(f, as_of)
+        )
     elif include_superseded:
         excluded_ids = set()
     else:
-        issues: dict[str, list[str]] = {}
-        excluded_ids = _excluded_for_current(family, _older_by_newer(links), issues)
-        _log_issues(issues)
+        excluded_ids = _excluded_in_views(
+            family,
+            links,
+            view_tenant_id,
+            lambda f, view_links: _excluded_for_current(f, _older_by_newer(view_links), issues),
+        )
+    _log_issues(issues)
+    if view_tenant_id is not None:
+        family = _tenant_views(family, view_tenant_id)[0]
 
     candidates = [v for v in family if v.document_id not in excluded_ids]
     if not candidates:
@@ -303,6 +372,7 @@ def resolve_excluded_document_ids(
     as_of: date | None,
     include_superseded: bool,
     version_scope: str = "current",
+    view_tenant_id: str | None = None,
 ) -> set[str]:
     """Compute the set of `document_id`s a freshness policy excludes from retrieval.
 
@@ -322,6 +392,12 @@ def resolve_excluded_document_ids(
         keeps every family member effective on or before `as_of` (every
         member when `as_of` is `None`) and excludes only versions that
         took effect later, for questions comparing versions.
+    view_tenant_id : str | None, optional
+        The tenant of a caller restricted to its own tenant (plus shared
+        documents). Families are then resolved within that view only. Leave
+        `None` for an unrestricted or cross-tenant caller; a multi-tenant
+        family is then resolved per tenant view and a document is excluded
+        only if every view containing it excludes it.
 
     Returns
     -------
@@ -329,20 +405,26 @@ def resolve_excluded_document_ids(
         `document_id`s that should be excluded from this query's retrieval.
         Empty when there are no version families, or none are excluded.
     """
-    if version_scope == "history":
-        families = _build_families(versions)
-        return set().union(*(_excluded_for_history(f, as_of) for f in families))
-    if as_of is None and include_superseded:
+    if version_scope != "history" and as_of is None and include_superseded:
         return set()
 
     links = _supersession_links(versions)
-    older_by_newer = _older_by_newer(links)
-    excluded: set[str] = set()
     issues: dict[str, list[str]] = {}
-    for family in _build_families(versions, links):
+
+    def resolve(family: list[DocumentVersionInfo], family_links: list[_Link]) -> set[str]:
+        if version_scope == "history":
+            return _excluded_for_history(family, as_of)
         if as_of is not None:
-            excluded |= _excluded_for_as_of(family, as_of)
-        else:
-            excluded |= _excluded_for_current(family, older_by_newer, issues)
+            return _excluded_for_as_of(family, as_of)
+        return _excluded_for_current(family, _older_by_newer(family_links), issues)
+
+    families = _build_families(versions, links)
+    family_of = {v.document_id: i for i, family in enumerate(families) for v in family}
+    links_by_family: dict[int, list[_Link]] = {}
+    for link in links:
+        links_by_family.setdefault(family_of[link[0]], []).append(link)
+    excluded: set[str] = set()
+    for i, family in enumerate(families):
+        excluded |= _excluded_in_views(family, links_by_family.get(i, []), view_tenant_id, resolve)
     _log_issues(issues)
     return excluded

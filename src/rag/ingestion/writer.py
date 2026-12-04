@@ -11,12 +11,14 @@ docstring for the data-loss bug this closes.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import time
 from pathlib import Path
 
 from rag.embedders.base import Embedder
+from rag.ingestion.asset_paths import resolve_contained_asset
 from rag.retrieval.field_policy import combine_scannable_fields, detect_sensitive_field_ids
 from rag.schemas import Chunk, ChunkMetadata, ChunkSpan, RawDocument, VisionCallStats
 from rag.vectorstore.base import VectorStore
@@ -25,6 +27,19 @@ from rag.vision.base import VisionProvider
 logger = logging.getLogger(__name__)
 
 _IMAGE_ALT_TEXT_RE = re.compile(r"^!\[([^\]\[]*)\]")
+
+
+def vision_cache_prompt_key(
+    prompt_version: str, alt_text: str | None, tenant_id: str | None
+) -> str:
+    """Return the cache's `prompt_version` key: the provider's version plus a context digest.
+
+    The digest covers every per-document input to the vision prompt (alt
+    text) and the owning tenant, so a description is never reused across
+    different alt text or across tenants. Only the digest is stored.
+    """
+    context = json.dumps([tenant_id, alt_text], ensure_ascii=True)
+    return f"{prompt_version}|ctx={hashlib.sha256(context.encode()).hexdigest()[:32]}"
 
 
 class Writer:
@@ -102,9 +117,34 @@ class Writer:
         list[Chunk]
             The built chunks, each with its embedding set, not yet persisted.
         """
+        return self.write_with_status(
+            document, document_id, chunk_spans, dataset_id, category, asset_base_dir
+        )[0]
+
+    def write_with_status(
+        self,
+        document: RawDocument,
+        document_id: str,
+        chunk_spans: list[ChunkSpan],
+        dataset_id: str,
+        category: str | None = None,
+        asset_base_dir: Path | None = None,
+    ) -> tuple[list[Chunk], int]:
+        """Like `write`, also returning how many vision calls failed.
+
+        Returns
+        -------
+        tuple[list[Chunk], int]
+            The built chunks, and the number of images whose vision
+            description could not be produced this call. A non-zero count
+            means the document's vision enrichment is incomplete.
+        """
+        vision_failures = 0
         if self._vision_provider is not None:
             base_dir = asset_base_dir or Path(document.source).parent
-            chunk_spans = self._with_vision_siblings(chunk_spans, document, base_dir)
+            chunk_spans, vision_failures = self._with_vision_siblings(
+                chunk_spans, document, base_dir
+            )
         texts = [span.text for span in chunk_spans]
         embeddings = self._embedder.embed_documents(texts)
         chunk_ids = [f"{document_id}_{i}" for i in range(len(chunk_spans))]
@@ -161,7 +201,7 @@ class Writer:
             )
             for i, (span, embedding) in enumerate(zip(chunk_spans, embeddings, strict=True))
         ]
-        return chunks
+        return chunks, vision_failures
 
     @staticmethod
     def _compute_parent_chunk_ids(
@@ -201,20 +241,22 @@ class Writer:
 
     def _with_vision_siblings(
         self, chunk_spans: list[ChunkSpan], document: RawDocument, asset_base_dir: Path
-    ) -> list[ChunkSpan]:
+    ) -> tuple[list[ChunkSpan], int]:
         """Insert a vision-generated sibling span immediately after each image span.
 
         Only called when a `VisionProvider` is configured. For each
-        `content_type="image"` span, resolves `source_anchor` to a file
-        relative to `asset_base_dir`, and consults the image-description
-        cache (keyed on the image's sha256, so an unchanged image is never
-        reprocessed) before calling `VisionProvider.describe_image`. The
-        original caption/alt-text span is never modified.
+        `content_type="image"` span, resolves `source_anchor` inside
+        `asset_base_dir` (see `resolve_contained_asset`; a reference that
+        could escape it is never read), and consults the image-description
+        cache before calling `VisionProvider.describe_image`. The cache key
+        covers the image bytes, provider, model, prompt version, alt text,
+        and tenant (see `vision_cache_prompt_key`). The original
+        caption/alt-text span is never modified.
 
         A `describe_image` failure (unreachable provider, timeout,
-        unparsable response) is logged and skipped rather than propagated:
-        that one image gets no vision sibling, but the rest of the
-        document still ingests normally.
+        unparsable response) is logged and counted rather than propagated:
+        that one image gets no vision sibling, and the caller records the
+        document as needing another attempt.
 
         Parameters
         ----------
@@ -228,31 +270,41 @@ class Writer:
 
         Returns
         -------
-        list[ChunkSpan]
+        tuple[list[ChunkSpan], int]
             `chunk_spans` with a vision-generated sibling inserted after
             each image span whose asset file was found on disk and whose
-            `describe_image` call succeeded.
+            `describe_image` call succeeded, and the number of failed calls.
         """
         assert self._vision_provider is not None  # only called from write() when set
         provider = self._vision_provider
         result: list[ChunkSpan] = []
+        failures = 0
         for span in chunk_spans:
             result.append(span)
             if span.content_type != "image" or not span.source_anchor:
                 continue
-            image_path = (asset_base_dir / span.source_anchor).resolve()
+            image_path = resolve_contained_asset(asset_base_dir, span.source_anchor)
+            if image_path is None:
+                logger.warning(
+                    "vision_asset_outside_document_directory",
+                    extra={"source_anchor": span.source_anchor},
+                )
+                continue
             if not image_path.is_file():
                 continue
 
             checksum = hashlib.sha256(image_path.read_bytes()).hexdigest()
             self.vision_stats.images_processed += 1
+            alt_match = _IMAGE_ALT_TEXT_RE.match(span.text)
+            alt_text = alt_match.group(1) if alt_match else None
+            prompt_key = vision_cache_prompt_key(
+                provider.prompt_version, alt_text, document.tenant_id
+            )
             description = self._vectorstore.get_cached_image_description(
-                checksum, provider.provider_name, provider.model_name, provider.prompt_version
+                checksum, provider.provider_name, provider.model_name, prompt_key
             )
             if description is None:
                 self.vision_stats.cache_misses += 1
-                alt_match = _IMAGE_ALT_TEXT_RE.match(span.text)
-                alt_text = alt_match.group(1) if alt_match else None
                 call_start = time.perf_counter()
                 try:
                     description = provider.describe_image(image_path, alt_text=alt_text)
@@ -265,6 +317,7 @@ class Writer:
                         },
                         exc_info=True,
                     )
+                    failures += 1
                     continue
                 self.vision_stats.total_latency_ms += (time.perf_counter() - call_start) * 1000
                 self._vectorstore.cache_image_description(
@@ -272,7 +325,7 @@ class Writer:
                     source_path=str(Path(document.source).parent / span.source_anchor),
                     provider=provider.provider_name,
                     model_name=provider.model_name,
-                    prompt_version=provider.prompt_version,
+                    prompt_version=prompt_key,
                     description=description,
                 )
             else:
@@ -290,4 +343,4 @@ class Writer:
                     page=span.page,
                 )
             )
-        return result
+        return result, failures

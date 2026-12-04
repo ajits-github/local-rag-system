@@ -530,7 +530,7 @@ class JWTConfig(BaseModel):
     required_claims : list[str]
         Claims that must be present; a token missing any is rejected with
         reason `missing_claim` (see `AuthFailureReason`), independent of
-        signature validity.
+        signature validity. `exp` is always required in addition.
     """
 
     algorithm: Literal["HS256", "RS256", "ES256"] = "HS256"

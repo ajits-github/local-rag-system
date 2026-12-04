@@ -134,6 +134,18 @@ neither: v1 is excluded as superseded and v2 by its ACL. Returning v1
 would present stale content as current. Proven against PostgreSQL in
 `test_restricted_superseding_version_is_never_leaked_or_replaced_by_the_old_one`.
 
+### Shared documents and tenant-specific successors
+
+A shared document (`tenant_id` null) may be superseded by several tenants'
+own successors. Such a family is resolved per tenant view: that tenant's
+members plus the shared ones. A caller restricted to one tenant (ACL
+enforced, no cross-tenant support role) is resolved in its own view only,
+so tenant B's newer successor never hides tenant A's current version, and a
+tenant with no successor still sees the shared base. Any other caller gets
+every tenant's view, and a shared member is excluded only when every view
+excludes it (`RetrievalPipeline.freshness_view_tenant`,
+`freshness._tenant_views`).
+
 ## Document lifecycle
 
 | Event | What happens | Identity |
@@ -184,16 +196,22 @@ ingestion:
 
 Each round, per source:
 
-1. Takes an in-process lock and a lock file in `state_dir`. A second
-   trigger reports `locked` and does nothing; a lock file older than
-   `lock_stale_seconds` is taken over, and a running scan refreshes it.
+1. Takes an in-process lock and a lock file in `state_dir` that records a
+   random owner token. A second trigger reports `locked` and does nothing;
+   a lock file older than `lock_stale_seconds` is taken over (renamed
+   aside first, and put back if it turns out to be a fresh lock), and a
+   running scan refreshes it. A scan deletes the lock only if it still
+   carries its own token, so a stalled scan that was taken over never
+   removes its successor's lock.
 2. Checks the directory exists and is readable, else `root_unavailable`.
 3. Walks it (hidden entries, `~$`/`.#` lock files and `*.tmp`/`*.swp`-style
    temporaries skipped; extensions matched case-insensitively). Files
    modified within `settle_seconds` are deferred.
 4. Skips a file whose stored checksum equals its sha256 without loading it,
    when no vision provider or graph projection makes the checksum differ
-   from the plain file digest; otherwise calls `ingest_file`. The manifest
+   from the plain file digest and the stored `pipeline_fingerprint` matches
+   the current embedding/chunking/vision configuration; otherwise calls
+   `ingest_file`. The manifest
    hint (size, mtime, inode) lets an untouched file skip hashing; an atomic
    write-then-rename replacement changes the inode and is re-hashed even if
    size and mtime match. A file whose path was stored under another

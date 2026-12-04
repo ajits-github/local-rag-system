@@ -170,9 +170,9 @@ def test_pdf_upload_image_asset_naming_survives_temp_staging_directory(tmp_path:
 
     With no pre-existing sibling `assets/` folder, `PDFLoader` extracts
     its embedded image and writes it via `loaders/base.py:
-    resolve_image_asset`, named `f"{document_path.stem}-figure-01{ext}"`.
-    Loaded from a staged path, `document_path.stem` must be the original
-    filename's stem (`quarterly-report`), never the staging directory's
+    resolve_image_asset`, named `f"{document_path.name}-figure-01{ext}"`.
+    Loaded from a staged path, `document_path.name` must be the original
+    filename (`quarterly-report.pdf`), never the staging directory's
     random name. [Test B, and the focused Codex-leak test]
     """
     staged = _staged_path(tmp_path, "quarterly-report.pdf")
@@ -181,9 +181,9 @@ def test_pdf_upload_image_asset_naming_survives_temp_staging_directory(tmp_path:
     doc = PDFLoader().load(staged)
 
     assert doc.title == "quarterly-report"
-    written_asset = staged.parent / "assets" / "quarterly-report-figure-01.png"
+    written_asset = staged.parent / "assets" / "quarterly-report.pdf-figure-01.png"
     assert written_asset.is_file(), "expected the extracted image under the *original* stem"
-    assert "assets/quarterly-report-figure-01.png" in doc.content
+    assert "assets/quarterly-report.pdf-figure-01.png" in doc.content
     _assert_raw_loader_output_clean(doc)
 
 
@@ -198,9 +198,9 @@ def test_docx_upload_image_asset_naming_survives_temp_staging_directory(tmp_path
     doc = DocxLoader().load(staged)
 
     assert doc.title == "standalone-report"
-    written_asset = staged.parent / "assets" / "standalone-report-figure-01.png"
+    written_asset = staged.parent / "assets" / "standalone-report.docx-figure-01.png"
     assert written_asset.is_file()
-    assert "assets/standalone-report-figure-01.png" in doc.content
+    assert "assets/standalone-report.docx-figure-01.png" in doc.content
     _assert_raw_loader_output_clean(doc)
 
 
@@ -224,7 +224,9 @@ class _StatefulRecordingVectorStore:
     def health_check(self) -> bool:
         return True
 
-    def get_or_create_document_id(self, source: str, checksum: str, dataset_id: str):
+    def get_or_create_document_id(
+        self, source: str, checksum: str, dataset_id: str, pipeline_fingerprint=None
+    ):
         key = (source, dataset_id)
         if key not in self._documents:
             self._next_id += 1
@@ -245,7 +247,9 @@ class _StatefulRecordingVectorStore:
     def add_chunks(self, chunks: list[Chunk]) -> None:
         self.written_chunks.extend(chunks)
 
-    def replace_document_chunks(self, document_id: str, checksum: str, chunks: list[Chunk]) -> None:
+    def replace_document_chunks(
+        self, document_id: str, checksum: str, chunks: list[Chunk], **_kwargs
+    ) -> None:
         """Delete `document_id`'s old chunks, then record the new ones (test double: non-atomic)."""
         self.delete_chunks_by_document_id(document_id)
         self.add_chunks(chunks)
@@ -274,7 +278,7 @@ def test_recursive_scan_of_persisted_chunks_finds_no_temp_marker(tmp_path: Path)
         _assert_no_temp_marker(chunk)
     image_chunks = [c for c in vectorstore.written_chunks if c.metadata.content_type == "image"]
     assert image_chunks, "expected the embedded image to produce its own chunk"
-    assert image_chunks[0].metadata.attachment_name == "quarterly-report-figure-01.png"
+    assert image_chunks[0].metadata.attachment_name == "quarterly-report.pdf-figure-01.png"
 
 
 def test_successful_reupload_through_different_staging_dirs_keeps_same_document_id(

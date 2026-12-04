@@ -27,7 +27,9 @@ class StatefulFakeVectorStore:
         """Report healthy, always."""
         return True
 
-    def get_or_create_document_id(self, source: str, checksum: str, dataset_id: str):
+    def get_or_create_document_id(
+        self, source: str, checksum: str, dataset_id: str, pipeline_fingerprint=None
+    ):
         """Assign a stable id per (source, dataset_id), reporting whether the checksum changed."""
         key = (source, dataset_id)
         if key not in self._documents:
@@ -64,7 +66,9 @@ class StatefulFakeVectorStore:
                 self._chunk_counts.get(c.metadata.document_id, 0) + 1
             )
 
-    def replace_document_chunks(self, document_id: str, checksum: str, chunks: list[Chunk]) -> None:
+    def replace_document_chunks(
+        self, document_id: str, checksum: str, chunks: list[Chunk], **_kwargs
+    ) -> None:
         """Delete `document_id`'s old chunks, then record the new ones (test double: non-atomic)."""
         self.delete_chunks_by_document_id(document_id)
         self.add_chunks(chunks)

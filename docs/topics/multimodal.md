@@ -69,7 +69,12 @@ older-schema artifacts kept for history, never edited).
   provider, not this one). `factory.build_vision_provider`,
   `Writer._with_vision_siblings`, and a Postgres-backed
   `image_description_cache` table (composite-keyed on checksum + provider
-  + model + prompt_version) are wired end-to-end. A vision description is
+  + model + prompt_version) are wired end-to-end. The stored
+  `prompt_version` key also carries a digest of the image's alt text and
+  the owning tenant (`writer.vision_cache_prompt_key`), so a description is
+  never reused across different alt text or across tenants. A failed vision
+  call marks the document's stored `pipeline_fingerprint` as incomplete, so
+  the next ingest of the unchanged file retries it. A vision description is
   always a *second, sibling* chunk (`vision_generated=True`,
   `vision_description=<text>`) alongside, never overwriting, the
   caption/alt-text chunk, regardless of provider.

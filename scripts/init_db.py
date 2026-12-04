@@ -82,6 +82,20 @@ def build_schema_sql(*, documents_table: str, chunks_table: str, dimension: int)
     -- Checksum last projected into the graph; NULL or stale means the
     -- graph projection must be (re)built (see IngestionPipeline.ingest_file).
     ALTER TABLE {documents_table} ADD COLUMN IF NOT EXISTS graph_checksum TEXT;
+    -- Identity of the embedding/chunking/vision configuration the stored
+    -- chunks were built with. NULL (rows from before this column) is treated
+    -- as unknown, so the next ingest rebuilds the document.
+    ALTER TABLE {documents_table} ADD COLUMN IF NOT EXISTS pipeline_fingerprint TEXT;
+    -- Access-control governance recorded on the document row when it is first
+    -- written; re-ingestion keeps it, and only the audited administrative
+    -- operation (scripts/set_document_governance.py) changes it. With
+    -- governance_recorded TRUE, a NULL owner means a shared document.
+    -- Backfilled from each document's first chunk below.
+    ALTER TABLE {documents_table} ADD COLUMN IF NOT EXISTS owner_tenant_id TEXT;
+    ALTER TABLE {documents_table} ADD COLUMN IF NOT EXISTS allowed_roles TEXT[];
+    ALTER TABLE {documents_table} ADD COLUMN IF NOT EXISTS classification TEXT;
+    ALTER TABLE {documents_table}
+        ADD COLUMN IF NOT EXISTS governance_recorded BOOLEAN NOT NULL DEFAULT FALSE;
 
     -- Migrations for tables created before the structured-content metadata
     -- fields (content_type/section_path/code_language/table_headers/
@@ -183,6 +197,29 @@ def build_schema_sql(*, documents_table: str, chunks_table: str, dimension: int)
     -- count of manual page breaks). NULL for source types with no fixed
     -- pagination (Markdown/text/HTML).
     ALTER TABLE {chunks_table} ADD COLUMN IF NOT EXISTS page INTEGER;
+
+    UPDATE {documents_table} d
+    SET owner_tenant_id = c.tenant_id, allowed_roles = c.allowed_roles,
+        classification = c.classification, governance_recorded = TRUE
+    FROM (
+        SELECT DISTINCT ON (document_id) document_id, tenant_id, allowed_roles, classification
+        FROM {chunks_table} ORDER BY document_id, chunk_index
+    ) c
+    WHERE c.document_id = d.document_id AND NOT d.governance_recorded;
+    -- A document with no chunks keeps an owner recorded before the flag existed.
+    UPDATE {documents_table} SET governance_recorded = TRUE
+    WHERE NOT governance_recorded AND owner_tenant_id IS NOT NULL;
+
+    -- Append-only trail of administrative governance changes.
+    CREATE TABLE IF NOT EXISTS document_governance_audit (
+        audit_id BIGSERIAL PRIMARY KEY,
+        document_id TEXT NOT NULL,
+        changed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        actor TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        previous JSONB,
+        new JSONB NOT NULL
+    );
 
     -- Caches a VisionProvider's generated description per image, keyed by
     -- the image file's own sha256 checksum *plus* provider/model/prompt

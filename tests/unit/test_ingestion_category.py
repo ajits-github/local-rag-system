@@ -20,7 +20,7 @@ class FakeVectorStore:
         return True
 
     def get_or_create_document_id(
-        self, source: str, checksum: str, dataset_id: str
+        self, source: str, checksum: str, dataset_id: str, pipeline_fingerprint=None
     ) -> tuple[str, bool]:
         """Assign a new incrementing document id, always reporting `changed`."""
         self._next_id += 1
@@ -39,7 +39,9 @@ class FakeVectorStore:
         """Record `chunks` in `written_chunks` for assertions."""
         self.written_chunks.extend(chunks)
 
-    def replace_document_chunks(self, document_id: str, checksum: str, chunks: list[Chunk]) -> None:
+    def replace_document_chunks(
+        self, document_id: str, checksum: str, chunks: list[Chunk], **_kwargs
+    ) -> None:
         """Delete `document_id`'s old chunks, then record the new ones (test double: non-atomic)."""
         self.delete_chunks_by_document_id(document_id)
         self.add_chunks(chunks)

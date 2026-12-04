@@ -361,7 +361,11 @@ class RetrievalPipeline:
             logger.info("freshness_resolved_across_datasets")
         excluded = sorted(
             resolve_excluded_document_ids(
-                resolved_versions, as_of, include_superseded, version_scope
+                resolved_versions,
+                as_of,
+                include_superseded,
+                version_scope,
+                view_tenant_id=self.freshness_view_tenant(acl_auth),
             )
         )
         if version_scope == "history":
@@ -388,6 +392,18 @@ class RetrievalPipeline:
             resolved_excluded_document_ids=excluded,
             acl_enforced=False,
         )
+
+    def freshness_view_tenant(self, auth: AuthorizationContext | None) -> str | None:
+        """Return the tenant whose view freshness families are resolved in, if restricted.
+
+        Only an ACL-enforced caller with a tenant and no cross-tenant support
+        role is restricted to one tenant's documents plus shared ones; every
+        other caller gets per-tenant resolution (see `resolve_excluded_document_ids`).
+        """
+        if auth is None or not auth.acl_enforced or auth.tenant_id is None:
+            return None
+        support_roles = set(self._config.security.authorization.cross_tenant_support_roles)
+        return None if support_roles.intersection(auth.roles) else auth.tenant_id
 
     def _audit_authorization_exclusions(
         self,

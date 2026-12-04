@@ -145,7 +145,8 @@ def test_oversized_upload_returns_413(tmp_path, monkeypatch):
             files={"files": ("big.txt", b"x" * 1000, "text/plain")},
         )
         assert response.status_code == 413
-        assert list(tmp_path.glob("*")) == []  # partial upload cleaned up, not left on disk
+        # The partial upload is cleaned up, not left on disk.
+        assert [p for p in tmp_path.rglob("*") if p.is_file()] == []
     finally:
         app.dependency_overrides.pop(get_config, None)
         app.dependency_overrides.pop(get_ingestion_pipeline, None)

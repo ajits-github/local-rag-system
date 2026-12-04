@@ -11723,3 +11723,85 @@ OPS-019's signal source; RET-009/projection before any 50,000-document dataset; 
 
 ### Next recommended step
 Commit the follow-up changes after review, then push.
+
+## 2026-12-04 (session 36): Independent audit 38.1, verification and fixes
+
+### Context
+`.claude-prompts/38.1-Codex-Independent-Audit.md` listed 12 static findings against `main` at `7fbd29e` (still HEAD). The prompt `38.2` asked for each to be verified, fixed if confirmed, given a regression test that fails on the defective code, and recorded in `KNOWN_ISSUES.md`, with nothing committed before review. Work is on branch `fix/audit-38-ingestion-isolation`.
+
+### Verdicts
+Eleven confirmed, one not reproducible. Finding 7 (scheduler shortcuts skip graph repair) does not hold: both shortcuts require `checksum_is_file_digest`, which is `False` whenever graph extraction is active. Each confirmed finding was reproduced by running the new tests in a scratch worktree of `7fbd29e`, with the new imports stubbed so the failures are behavioral: e.g. zero rejections in the two-tenant race, `["a2", "shared"]` excluded for tenant A, a production-profile token without `exp` accepted, both datasets resolving to `data\uploads\report.pdf`.
+
+### Fixes
+Ownership re-checked inside `replace_document_chunks` after `SELECT ... FOR UPDATE`, and before the unchanged shortcut; graph repair uses stored governance (SEC-017 follow-up). One contained-path resolver for vision and the checksum (SEC-023). Per-dataset upload directories and full-filename asset names (SEC-024). Graph projection under a per-document advisory lock, gated on the current checksum, with a conditional `set_graph_checksum` (GRAPH-014). Freshness resolved per tenant view (RET-015). Vision cache key carries an alt-text and tenant digest (SEC-025). `documents.pipeline_fingerprint`, also used to retry failed vision calls (BUG-018, MULTI-003). Token-owned scheduler lock (DIST-007). `exp` always required (SEC-026). The one schema change is a nullable column added by `scripts/init_db.py`.
+
+A first idea folded the fingerprint into `documents.checksum`. It was dropped because `corpus_lineage.corpus_digest` is documented as independent of chunking and embedding, and experiment records compare it across such runs.
+
+### Verification
+Unit: 1619 passed, 9 skipped (8 missing optional packages, 1 symlink test needing rights this Windows user lacks). Integration: 43 passed, 181 skipped; Docker was not running, so no Postgres, Neo4j or Ollama. The four new Postgres tests in `tests/integration/test_ingestion_concurrency_pg.py` therefore have not run; SEC-017's follow-up, GRAPH-014 and BUG-018 stay IN PROGRESS until they do. Ruff lint and mypy (157 files) pass; `ruff format --check` flags only the three pre-existing files.
+
+### Open problems
+The Postgres integration run; issuer, audience and maximum token lifetime for the production profile; legacy uploads under `data/uploads/<name>` need re-upload plus deletion of the old row.
+
+### Next recommended step
+`make up`, run `tests/integration/test_ingestion_concurrency_pg.py` and the full integration suite, then review and commit.
+
+## 2026-12-04 (session 36, continued): Live verification before commit
+
+### Context
+Docker came up, so the review asked for the Postgres concurrency and migration tests, the full integration suite with PostgreSQL and Neo4j, a fix for zero-chunk ownership, a check that the fingerprint migration cannot mark old embeddings compatible, genuinely concurrent graph publication tests, and a legacy upload migration procedure.
+
+### Changes after review
+- Ownership: `documents.owner_tenant_id`, written by every chunk replacement and backfilled by `init_db.py`; the check reads it and falls back to chunks for unbackfilled rows. The chunk-only check let tenant B claim tenant A's empty document.
+- Fingerprint: a NULL fingerprint now means rebuild. The first version adopted the current fingerprint, which would have stamped every pre-upgrade row (195 of 195 on the dev database) as built with the current model.
+- `scripts/migrate_legacy_uploads.py`, with the pure path logic moved to `rag/ingestion/upload_paths.py`. Importing the API router from a script pulled in `get_config` and failed on the host because `.env` sets a container-only `RAG_CONFIG_PATH`.
+- `test_graph_checksum_set_read_and_clear` asserted that an arbitrary checksum is stored; it now asserts the conditional contract.
+
+### Findings
+- The dev database had the SEC-024 collision for real: two smoke-test datasets' documents both pointed at `data/uploads/password-policy.md`.
+- A caller-less re-ingest (CLI or scheduler) of an API upload replaces its caller-stamped tenant with the file's front matter, usually none, making it globally visible. Pre-existing; recorded as SEC-027, open, and the upgrade procedure forbids re-ingesting uploads that way.
+- All Python edits in session 36 had written CRLF into LF files (`Path.write_text` on Windows), inflating the diff to about 22,000 lines; normalized back to LF, and later edits pass `newline="
+"`. An earlier `ruff format` over `tests` had also reformatted the three pre-existing unformatted files; reverted.
+
+### Verification
+`tests/integration/test_ingestion_concurrency_pg.py`: 9 passed (8 of them stable over four consecutive runs). Full integration suite with PostgreSQL and Neo4j, Ollama down: 178 passed, 49 skipped (all Ollama), 2 failed: the Neo4j write-transaction timeout in `test_graph_authorization_isolation.py` (known, passed on rerun) and `test_graph_checksum_set_read_and_clear` (fixed as above, then passed). Unit: 1620 passed, 9 skipped. Ruff and mypy (158 files) pass.
+
+### Open problems
+SEC-027 (fixed below); production issuer/audience/token lifetime.
+
+### Next recommended step
+See the SEC-027 entry below.
+
+## 2026-12-04 (session 36, continued): Ollama-dependent integration tests
+
+### Verification
+The 13 files holding the 49 Ollama-dependent tests, run one file per process against live Ollama, PostgreSQL and Neo4j: 75 passed, 2 xfailed (AGT-004), 0 failed, every file exit 0. A first single-process run of all 13 files crashed with a Windows access violation (exit 139) while loading a model in `test_authorization_isolation.py`, most likely memory pressure on the 8 GB host after several models had loaded; run in its own process that file passed 11 of 11. `test_agent_query_stream.py` took 41 minutes for 2 tests on CPU.
+
+### Warnings
+Most of the roughly 1,100 warnings in a full integration run are the Neo4j driver's `asyncio.iscoroutinefunction` DeprecationWarning under Python 3.14, repeated per call; the graph file alone emits 273. None come from the changed code.
+
+## 2026-12-04 (session 36, continued): SEC-027 fail-closed document governance
+
+### Context
+The review asked for a fail-closed ownership policy: a re-ingest without an authenticated caller must keep all stored governance (tenant, roles, classification), ownership may change only through an authorized, audited administrative operation, and this must hold transactionally across API, CLI and scheduled ingestion, the unchanged shortcuts, and graph repair.
+
+### Changes
+- `documents` gains `allowed_roles`, `classification`, `governance_recorded`, plus a `document_governance_audit` table; `init_db.py` backfills from each document's first chunk (dev database: 209 of 210 recorded; the remaining row has no chunks and no owner).
+- `vectorstore/base.py`: `DocumentGovernance`, `resolve_document_governance` (stored always wins; tenant mismatch refused or preserved), `apply_governance`, `get_document_governance_record`, `set_document_governance`.
+- `PgVectorStore.replace_document_chunks` resolves governance under the `FOR UPDATE` row lock and writes chunks with the effective values; it replaces the `enforce_owner`/`owner_tenant_id` parameters.
+- Pipeline: mismatch policy is `preserve` with no caller, or for a support role naming no tenant, else `reject`. Graph projection reads the record inside the projection lock.
+- `scripts/set_document_governance.py`: dry run unless `--apply`; `--actor` and `--reason` required.
+
+### Findings
+- A support-role re-upload without front matter used to stamp the support tenant onto another tenant's document, silently transferring ownership. `test_privileged_caller_may_replace_a_document_owned_by_another_tenant` asserted that behaviour and passed only because its fake ignored governance; renamed to `test_privileged_caller_replaces_content_but_keeps_the_owner`.
+- A tenant could also claim a shared document by uploading over it; now refused.
+- Importing `rag.factory` in the admin script loads sentence-transformers and torch, so the dry run took minutes while the unit suite ran in parallel. Not a hang.
+
+### Verification
+Unit: 1629 passed, 9 skipped; `test_disconnect_is_noticed_while_the_queue_is_empty` failed once at 12.7 s against a 2 s bound under CPU contention, then passed alone. Integration with Ollama unreachable: 183 passed, 49 skipped, 1 failed (Neo4j write-transaction timeout, `test_graph_authorization_isolation.py`, 12 of 12 on rerun). Ollama files (authorization isolation, field-level redaction x2, graph ingestion, layout-aware ingestion, E2E scenarios), one per process: 40 passed. Ruff and mypy (158 files) pass. Admin script dry run against the dev database printed previous and proposed governance without writing.
+
+### Open problems
+Production issuer/audience/token lifetime. The administrative operation is authorized by database access only, and the Neo4j ACL copy stays stale after a change until that document is re-ingested.
+
+### Next recommended step
+Review the diff, then commit.

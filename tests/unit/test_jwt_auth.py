@@ -124,3 +124,34 @@ def test_issuer_not_checked_when_unconfigured(monkeypatch):
     identity = verify_jwt(token, config)
 
     assert identity.subject == "alice"
+
+
+@pytest.mark.parametrize("required_claims", [["sub", "tenant_id", "roles"], ["sub"]])
+def test_signed_token_without_exp_is_rejected(monkeypatch, required_claims):
+    """`exp` is mandatory even when `required_claims` does not list it."""
+    config = _config(monkeypatch, required_claims=required_claims)
+    token = jwt.encode(
+        {"sub": "alice", "tenant_id": "tenant_alpha", "roles": ["tenant_alpha_operator"]},
+        "unit-test-only-not-a-real-secret",
+        algorithm="HS256",
+    )
+
+    with pytest.raises(AuthenticationError) as exc_info:
+        verify_jwt(token, config)
+    assert exc_info.value.reason == "missing_claim"
+
+
+def test_production_profile_rejects_a_signed_token_without_exp(monkeypatch):
+    """The shipped production profile does not accept a non-expiring token."""
+    from pathlib import Path
+
+    monkeypatch.setenv("JWT_HS256_SECRET", "unit-test-only-not-a-real-secret")
+    config = load_config(str(Path(__file__).parents[2] / "config" / "production.yaml"))
+    token = jwt.encode(
+        {"sub": "alice", "tenant_id": "tenant_alpha", "roles": ["reader"]},
+        "unit-test-only-not-a-real-secret",
+        algorithm="HS256",
+    )
+
+    with pytest.raises(AuthenticationError):
+        verify_jwt(token, config)

@@ -520,3 +520,51 @@ def test_source_label_shows_version_and_status():
     label = source_label(SearchResult(chunk=chunk, score=1.0))
     assert "version 1.0 (superseded)" in label
     assert "version" not in source_label(SearchResult(chunk=_chunk("d9", "kb/plain.md"), score=1.0))
+
+
+class _SharedBaseStore(_Store):
+    """A shared base document with one successor per tenant."""
+
+    def list_document_versions(self, dataset_id):
+        return [
+            DocumentVersionInfo(document_id="shared", source="pricing.md", status="superseded"),
+            DocumentVersionInfo(
+                document_id="a2",
+                source="a/pricing-v2.md",
+                status="active",
+                effective_from=date(2024, 6, 1),
+                supersedes_source="pricing.md",
+                tenant_id="tenant_a",
+            ),
+            DocumentVersionInfo(
+                document_id="b2",
+                source="b/pricing-v2.md",
+                status="active",
+                effective_from=date(2025, 1, 1),
+                supersedes_source="pricing.md",
+                tenant_id="tenant_b",
+            ),
+        ]
+
+
+@pytest.mark.parametrize("tenant", ["tenant_a", "tenant_b"])
+def test_tenant_caller_keeps_its_own_successor_of_a_shared_base(tenant):
+    """Resolution for a tenant caller never excludes that tenant's current version."""
+    pipeline = _pipeline(_SharedBaseStore(), authorization=True, freshness_without_auth=False)
+    caller = AuthorizationContext(tenant_id=tenant, roles=["reader"])
+
+    resolved = pipeline.resolve_auth(caller, {"dataset_id": "ds"})
+
+    assert resolved.resolved_excluded_document_ids == ["shared"]
+
+
+def test_support_role_caller_is_resolved_across_every_tenant_view():
+    """A cross-tenant support caller is not narrowed to its own tenant's view."""
+    pipeline = _pipeline(_SharedBaseStore(), authorization=True, freshness_without_auth=False)
+    support_role = pipeline._config.security.authorization.cross_tenant_support_roles[0]
+    caller = AuthorizationContext(tenant_id="tenant_a", roles=[support_role])
+
+    assert pipeline.freshness_view_tenant(pipeline.resolve_auth(caller, {})) is None
+    assert pipeline.freshness_view_tenant(
+        AuthorizationContext(tenant_id="tenant_a", roles=["reader"], acl_enforced=True)
+    ) == ("tenant_a")

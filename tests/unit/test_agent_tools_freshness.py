@@ -63,6 +63,10 @@ class FakePipeline:
         self.resolve_auth_calls.append({"auth": auth, "filters": filters, "versions": versions})
         return auth
 
+    def freshness_view_tenant(self, auth):
+        """Mirror `RetrievalPipeline.freshness_view_tenant` with no support roles configured."""
+        return auth.tenant_id if auth is not None and auth.acl_enforced else None
+
     def build_context_text(
         self, results, query, *, history_turns=None, tenant_id=None, system_prompt_text=None
     ):

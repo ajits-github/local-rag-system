@@ -9,7 +9,9 @@ structural metadata (`content_type`, `section_path`, `page`,
 `parent_chunk_id`) rather than treating a document as one flat string.
 
 Ingestion is incremental and idempotent: re-ingesting an unchanged file is
-a no-op (checksum-based), an edited file is re-chunked under its existing
+a no-op (checksum-based), unless the embedding, chunking, cleaner, or vision
+configuration changed since it was stored (`documents.pipeline_fingerprint`),
+in which case it is rebuilt; an edited file is re-chunked under its existing
 `document_id`, and documents removed from a directory target are detected
 and deleted from the vector store on the next run. An opt-in scheduler
 (`python -m rag.ingestion.scheduler`) repeats this on a timer with guards
@@ -63,3 +65,46 @@ For Markdown with a YAML front-matter block (`title`/`owner`/
 `title`/`author`/`last_modified` and strips the block before chunking;
 plain `.txt` or front-matter-less `.md` fall back to filename/filesystem
 timestamps as before.
+
+## Upgrading an existing database
+
+The release that added `documents.pipeline_fingerprint`, the recorded governance
+columns (`owner_tenant_id`, `allowed_roles`, `classification`,
+`governance_recorded`), the `document_governance_audit` table, and per-dataset
+upload directories needs a one-time upgrade. Run it with ingestion
+stopped, so nothing writes while rows and files move.
+
+1. Back up PostgreSQL (`pg_dump`) and `data/uploads/`.
+2. Stop the API and any scheduled scan.
+3. Run `python scripts/init_db.py`. It adds the columns and the audit table, and
+   records each document's governance from its first chunk. It is idempotent.
+4. Run `python scripts/migrate_legacy_uploads.py` (a dry run) and review each line:
+   - `would_copy`: the file's bytes match the document; it will be copied into the
+     dataset's directory.
+   - `foreign_bytes`: the shared legacy file now holds another dataset's upload.
+     The document's chunks are intact, but its original file is gone; re-upload it
+     after the migration.
+   - `missing`: no file on disk; only the stored path changes.
+   - `assets_unverified`: referenced images that will be copied as found. Legacy
+     extracted images shared one folder, so check them if vision is on.
+   - `conflict_target_exists`: a document already uses the new path; resolve it by hand.
+5. Run it again with `--apply`. Every `document_id`, chunk, and embedding is kept,
+   so a later re-upload of the same filename to the same dataset replaces that
+   document instead of creating a duplicate. Legacy files are copied, never
+   deleted; remove `data/uploads/<name>` files yourself once verified.
+6. Restart, then rebuild. Every existing document has no fingerprint, so its next
+   ingest re-chunks and re-embeds it once (and re-projects its graph when graph
+   extraction is on). Directory datasets rebuild on the next `make ingest` or
+   scheduled scan. API uploads are only rebuilt when re-uploaded: re-upload them
+   through the authenticated API. A caller-less re-ingest keeps each document's
+   recorded owner, roles and classification (`KNOWN_ISSUES.md` SEC-027), so
+   re-ingesting `data/uploads/<dataset dir>/` with the CLI is safe for governance
+   once step 3 has backfilled it. Check that first:
+   `SELECT count(*) FROM documents d WHERE NOT governance_recorded AND EXISTS
+   (SELECT 1 FROM chunks c WHERE c.document_id = d.document_id)` must be 0.
+7. Check what is still unrebuilt:
+   `SELECT dataset_id, count(*) FROM documents WHERE pipeline_fingerprint IS NULL GROUP BY 1`.
+
+Rollback: restore the backup, or run the previous release against the migrated
+database (it ignores the new columns, but it looks for uploads directly under
+`data/uploads/`, so re-uploads would create new documents).

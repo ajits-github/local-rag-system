@@ -379,6 +379,9 @@ docker compose up -d
 python scripts/init_db.py
 ```
 
+`init_db.py` is idempotent. An existing database also needs it after an
+upgrade; see "Upgrading an existing database" in `docs/topics/ingestion.md`.
+
 Ingest the sample documents:
 
 ```bash

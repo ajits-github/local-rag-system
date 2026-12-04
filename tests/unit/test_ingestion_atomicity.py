@@ -38,7 +38,9 @@ class _CallRecordingVectorStore:
         """Report healthy, always."""
         return True
 
-    def get_or_create_document_id(self, source: str, checksum: str, dataset_id: str):
+    def get_or_create_document_id(
+        self, source: str, checksum: str, dataset_id: str, pipeline_fingerprint=None
+    ):
         """Assign a stable id per (source, dataset_id); never persists checksum itself."""
         self.calls.append("get_or_create_document_id")
         key = (source, dataset_id)
@@ -62,7 +64,9 @@ class _CallRecordingVectorStore:
         self.calls.append("add_chunks")
         self.written_chunks.extend(chunks)
 
-    def replace_document_chunks(self, document_id: str, checksum: str, chunks: list[Chunk]) -> None:
+    def replace_document_chunks(
+        self, document_id: str, checksum: str, chunks: list[Chunk], **_kwargs
+    ) -> None:
         """Record the call, commit `checksum`, and atomically replace `document_id`'s chunks."""
         self.calls.append("replace_document_chunks")
         key = next(k for k, v in self._documents.items() if v[0] == document_id)
