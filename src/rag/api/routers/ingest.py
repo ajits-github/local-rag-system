@@ -18,18 +18,22 @@ from rag.audit import log_audit_event, pseudonymous_subject
 from rag.config import AppConfig
 from rag.ingestion.governance import IngestCallerContext, IngestGovernanceError
 from rag.ingestion.pipeline import IngestionPipeline
+from rag.ingestion.upload_paths import dataset_upload_dir
 
 router = APIRouter()
 _limiter = get_rate_limiter()
 
-# Uploads land here under their original filename (path components stripped,
-# see `_safe_upload_path`), so re-uploading the same file keeps the same
-# `source` identity (and therefore the same document_id). Checksum
-# comparison decides whether it needs re-indexing. The upload itself is
-# never streamed directly to this final path; see `_ingest_upload_atomically`,
-# which stages it (under its own original filename, just a randomized
-# parent directory) and installs it here only once ingestion succeeds.
+# Uploads land under a per-dataset subdirectory of this, under their original
+# filename (path components stripped, see `_safe_upload_path`), so
+# re-uploading the same file to the same dataset keeps the same `source`
+# identity (and therefore the same document_id), and the same filename in two
+# datasets never shares a physical file. Checksum comparison decides whether it
+# needs re-indexing. The upload itself is never streamed directly to this
+# final path; see `_ingest_upload_atomically`, which stages it (under its own
+# original filename, just a randomized parent directory) and installs it here
+# only once ingestion succeeds.
 UPLOAD_DIR = Path("data/uploads")
+
 
 _UPLOAD_CHUNK_BYTES = 1024 * 1024
 _TMP_UPLOAD_PREFIX = ".upload-tmp-"
@@ -44,21 +48,29 @@ class IngestResult(BaseModel):
     changed: bool
 
 
-def _safe_upload_path(filename: str) -> Path:
-    """Return `UPLOAD_DIR / <basename of filename>`, stripping any path components.
+def _dataset_upload_dir(dataset_id: str) -> Path:
+    """Return the dataset's own directory under `UPLOAD_DIR` (see `dataset_upload_dir`)."""
+    return dataset_upload_dir(dataset_id, UPLOAD_DIR)
+
+
+def _safe_upload_path(filename: str, dataset_id: str) -> Path:
+    """Return `<dataset upload dir> / <basename of filename>`, stripping any path components.
 
     Parameters
     ----------
     filename : str
         The client-supplied original filename.
+    dataset_id : str
+        The dataset the upload is ingested into.
 
     Returns
     -------
     Path
-        A destination path guaranteed to stay inside `UPLOAD_DIR`, even if
-        `filename` contains `../` or an absolute path.
+        A destination path guaranteed to stay inside the dataset's own
+        directory under `UPLOAD_DIR`, even if `filename` contains `../` or
+        an absolute path.
     """
-    return UPLOAD_DIR / Path(filename).name
+    return _dataset_upload_dir(dataset_id) / Path(filename.replace("\\", "/")).name
 
 
 async def _save_upload_bounded(upload: UploadFile, dest: Path, max_bytes: int) -> None:
@@ -156,8 +168,8 @@ def _install_staged_assets(staging_dir: Path, upload_dir: Path) -> None:
     to the file it's reading extracts its own embedded images and writes
     them there (`loaders/base.py:resolve_image_asset`). During a staged
     upload, "next to the file it's reading" is `staging_dir/assets/`, not
-    the final `UPLOAD_DIR/assets/` a persisted `source_anchor` (e.g.
-    `"assets/report-figure-01.png"`, later resolved against the
+    the final `<dataset upload dir>/assets/` a persisted `source_anchor` (e.g.
+    `"assets/report.pdf-figure-01.png"`, later resolved against the
     document's stable `source`) actually points at, so those files need
     moving into place before the staging directory is discarded, or the
     reference would dangle. A no-op when the document had no images to
@@ -168,8 +180,8 @@ def _install_staged_assets(staging_dir: Path, upload_dir: Path) -> None:
     staging_dir : Path
         The per-upload staging directory ingestion just ran against.
     upload_dir : Path
-        `UPLOAD_DIR`, where extracted assets permanently live, alongside
-        every document's own final file.
+        The dataset's upload directory, where extracted assets permanently
+        live alongside that dataset's documents.
     """
     staged_assets = staging_dir / "assets"
     if not staged_assets.is_dir():
@@ -204,9 +216,9 @@ async def _ingest_upload_atomically(
     Size-bounding, loader parsing, governance resolution, and the
     ingestion DB write all run against the staged file. Only once
     ingestion succeeds are any extracted image assets promoted into
-    `UPLOAD_DIR/assets/` and the staged file installed as `dest`
+    `dest.parent/assets/` and the staged file installed as `dest`
     (`os.replace`). Any failure removes the whole staging directory,
-    leaving an existing `dest`/`UPLOAD_DIR/assets/` untouched.
+    leaving an existing `dest`/`dest.parent/assets/` untouched.
 
     Parameters
     ----------
@@ -318,7 +330,7 @@ async def ingest(
     pipeline: IngestionPipeline = Depends(get_ingestion_pipeline),
     config: AppConfig = Depends(get_config),
 ) -> list[IngestResult]:
-    """Save each upload to `UPLOAD_DIR` and ingest it under `dataset_id`.
+    """Save each upload to the dataset's directory under `UPLOAD_DIR` and ingest it.
 
     Parameters
     ----------
@@ -351,13 +363,12 @@ async def ingest(
     """
     _enforce_ingest_authorization(identity, config)
     caller = _build_ingest_caller_context(identity, config)
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     max_upload_bytes = config.security.dos_limits.max_upload_bytes
     results = []
     for upload in files:
         if not upload.filename:
             raise HTTPException(status_code=422, detail="Uploaded file is missing a filename")
-        dest = _safe_upload_path(upload.filename)
+        dest = _safe_upload_path(upload.filename, dataset_id)
         try:
             result = await _ingest_upload_atomically(
                 upload, dest, dataset_id, pipeline, caller, max_upload_bytes

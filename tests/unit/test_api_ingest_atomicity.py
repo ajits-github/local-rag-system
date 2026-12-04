@@ -26,6 +26,7 @@ from fastapi.testclient import TestClient
 
 from rag.api.deps import get_config, get_ingestion_pipeline
 from rag.api.main import app
+from rag.api.routers.ingest import _dataset_upload_dir
 from rag.config import load_config
 from rag.ingestion.governance import IngestGovernanceError
 
@@ -96,9 +97,11 @@ def _token(**claim_overrides):
 
 @pytest.fixture
 def upload_dir(tmp_path, monkeypatch):
-    """Redirect `UPLOAD_DIR` to an isolated `tmp_path`, real filesystem I/O."""
+    """Redirect `UPLOAD_DIR` to `tmp_path`; return the test dataset's own upload directory."""
     monkeypatch.setattr("rag.api.routers.ingest.UPLOAD_DIR", tmp_path)
-    return tmp_path
+    dataset_dir = _dataset_upload_dir("test-dataset")
+    dataset_dir.mkdir(parents=True)
+    return dataset_dir
 
 
 @pytest.fixture
@@ -241,3 +244,46 @@ def test_successful_upload_persists_final_source_path_not_a_temp_filename(client
     assert call["path_existed_at_call"] is True
     assert call["path_bytes_at_call"] == b"%PDF-1.4 fake pdf bytes"
     assert _no_leftover_tmp_files(upload_dir)
+
+
+def test_same_filename_in_two_datasets_keeps_two_independent_files(client_with, tmp_path):
+    """One dataset's upload never overwrites another dataset's file of the same name."""
+    client, pipeline = client_with(_no_auth_config())
+
+    for dataset_id, body in (("finance", b"FINANCE REPORT"), ("hr", b"HR REPORT")):
+        response = client.post(
+            "/ingest",
+            data={"dataset_id": dataset_id},
+            files={"files": ("report.md", body, "text/markdown")},
+        )
+        assert response.status_code == 200
+
+    finance, hr = (_dataset_upload_dir(d) / "report.md" for d in ("finance", "hr"))
+    assert finance.read_bytes() == b"FINANCE REPORT"
+    assert hr.read_bytes() == b"HR REPORT"
+    assert [c["source_override"] for c in pipeline.calls] == [str(finance), str(hr)]
+
+
+@pytest.mark.parametrize("dataset_id", ["../escape", "a/b", "..", "con", "x" * 200])
+def test_dataset_upload_directory_is_a_single_contained_segment(tmp_path, monkeypatch, dataset_id):
+    """Any dataset id maps to one directory directly under `UPLOAD_DIR`."""
+    monkeypatch.setattr("rag.api.routers.ingest.UPLOAD_DIR", tmp_path)
+
+    directory = _dataset_upload_dir(dataset_id)
+
+    assert directory.parent == tmp_path
+    assert directory.name not in {"", ".", ".."}
+    assert _dataset_upload_dir("a_b") != _dataset_upload_dir("a/b")
+
+
+def test_extracted_assets_of_same_stem_documents_do_not_collide(tmp_path):
+    """`report.pdf` and `report.docx`, each extracted in its own staging dir, get distinct names."""
+    from rag.loaders.base import resolve_image_asset
+
+    names = []
+    for filename in ("report.pdf", "report.docx"):
+        staging = tmp_path / filename
+        staging.mkdir()
+        names.append(resolve_image_asset(staging / filename, 0, lambda: (b"img", ".png")))
+
+    assert names == ["assets/report.pdf-figure-01.png", "assets/report.docx-figure-01.png"]

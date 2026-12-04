@@ -303,9 +303,9 @@ def test_docx_loader_writes_fallback_asset_when_no_assets_folder_exists(tmp_path
 
     doc = DocxLoader().load(path)
 
-    written = tmp_path / "assets" / "standalone-report-figure-01.png"
+    written = tmp_path / "assets" / "standalone-report.docx-figure-01.png"
     assert written.is_file()
-    assert "assets/standalone-report-figure-01.png" in doc.content
+    assert "assets/standalone-report.docx-figure-01.png" in doc.content
 
 
 # --- resolve_image_asset: shared assets/ folder disambiguation -------------
@@ -349,8 +349,8 @@ def test_resolve_image_asset_extracts_bytes_when_no_assets_dir(tmp_path: Path):
 
     result = resolve_image_asset(doc, 0, lambda: (b"raw-bytes", ".png"))
 
-    assert result == "assets/report-figure-01.png"
-    assert (tmp_path / "assets" / "report-figure-01.png").read_bytes() == b"raw-bytes"
+    assert result == "assets/report.pdf-figure-01.png"
+    assert (tmp_path / "assets" / "report.pdf-figure-01.png").read_bytes() == b"raw-bytes"
 
 
 # --- Layout-aware PDF extraction: helper-level (no real PDF needed) --------

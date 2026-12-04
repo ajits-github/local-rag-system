@@ -122,7 +122,9 @@ def resolve_image_asset(
     convention this project's evaluation corpora use for pre-supplied
     figures. Falls back to writing the image's own bytes (from
     `image_bytes_factory`, called only in this fallback) into a new
-    `assets/` directory as `<document-stem>-figure-{n:02d}<ext>`.
+    `assets/` directory as `<document-filename>-figure-{n:02d}<ext>`. The
+    full filename (with its extension) keeps `report.pdf` and
+    `report.docx` in one folder from writing the same asset names.
 
     Runs on every ingestion of the document, so the fallback write must
     be idempotent: the same index always resolves to the same filename
@@ -156,6 +158,6 @@ def resolve_image_asset(
             return f"assets/{matched[image_index].name}"
     assets_dir.mkdir(exist_ok=True)
     data, ext = image_bytes_factory()
-    name = f"{document_path.stem}-figure-{image_index + 1:02d}{ext}"
+    name = f"{document_path.name}-figure-{image_index + 1:02d}{ext}"
     (assets_dir / name).write_bytes(data)
     return f"assets/{name}"
