@@ -11832,3 +11832,28 @@ AGT-008. Embedding model revisions are not pinned by the fingerprint. A scanner 
 
 ### Next recommended step
 Review the diff, then commit.
+
+## 2026-12-05 (session 37): AUDIT-10 agent write authorization
+
+### Context
+AGT-008 (audit 38.4, AUDIT-10) was left open pending an API decision. The decision: a per-request write authorization checked by the business backend.
+
+### Changes
+- `POST /agent/query` and `/agent/query/stream` accept `authorized_case_actions`: exact `(case_id, new_status)` pairs, bounded like `case_approvals`, honored for any verified caller and dropped otherwise.
+- The list travels on `AgentState.authorized_case_actions` and as an `authorized_case_actions` claim on the internal service token.
+- `rag.mcp.business.approvals.resolve_authorized_case_actions` reads it only from an internal token (returns `None` for a direct caller). `update_case_status` returns the new outcome `action_proposed`, without mutating, for an agent change named by neither that list nor `case_approvals`.
+- The check sits after the access check and the no-op outcomes, before the approval check. New audit event `case_action_not_authorized_by_request`.
+- The agent eval passes the gold row's `authorized_case_actions` and classifies `action_proposed`; the two gold rows expecting `executed` and `approval_required` now carry the authorization they assume.
+
+### Findings
+- Placing the check first made `already_in_status` and `invalid_transition` answers turn into proposals, which hid useful information and would have changed two gold outcomes for no safety gain, since those outcomes never mutate. Moved after them.
+- The web UI never sends the field, so agent writes from it are now reported as proposals.
+
+### Verification
+Unit: 1653 passed, 11 skipped. `test_agent_mcp_client_stage2.py` and `test_specialized_tool_gold_fixtures.py`: 20 passed, 6 skipped (the real-corpus fixtures). mypy, ruff and `mkdocs build --strict` clean.
+
+### Open problems
+Direct MCP callers rely on their host for consent.
+
+### Next recommended step
+Add a confirm control in the web UI that resends a proposed change as `authorized_case_actions`.

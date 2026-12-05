@@ -36,7 +36,6 @@ without basis. Detailed chronological session history remains in
 | EVAL-007 | MODERATE | ACCEPTED LIMITATION | Evaluation | A keyword-overlap answer metric penalized correct refusals |
 | EVAL-009 | MINOR | ACCEPTED LIMITATION | Evaluation | Generation dominated latency, and the latency A/B could not be trusted |
 | AGT-004 | MAJOR | IN PROGRESS | Agentic RAG | The tool worked, but the agent rarely chose it (specialized-tool selection) |
-| AGT-008 | MODERATE | OPEN | Agentic RAG | Agent write actions are authorized but not bound to the user's request |
 | OPS-019 | MINOR | OPEN | Operations | Postgres crashed and recovered during a live eval on the 8GB box |
 | SEC-007 | MODERATE | ACCEPTED LIMITATION | Security | Upload atomicity: a crash between the DB write and the file install leaves the database one step ahead (verified, self-healing on retry) |
 | MULTI-002 | MINOR | ACCEPTED LIMITATION | Multimodal | A working vision provider did not improve answers, because the model was weak |
@@ -2637,24 +2636,38 @@ Check the infrastructure before filing a tool bug: one row of a green-looking re
 
 ---
 
-### AGT-008: Agent write actions are authorized but not bound to the user's request
+### AGT-008: Agent write actions were authorized but not bound to the user's request
 
-**Status:** OPEN
+**Status:** FIXED
 **Severity:** MODERATE (business actions off by default; the case store is synthetic)
 **Area:** Agentic RAG / action authorization
-**Affected code:** `agent/graph.py` (tool dispatch), `mcp/business/store.py:update_case_status`
+**Affected code:** `mcp/business/store.py:update_case_status`, `mcp/business/approvals.py`, `agent/mcp_client.py:mint_internal_token`, `api/routers/agent_query.py`
 
 **Problem**
-`update_case_status` checks identity, tenant, role and transition validity, and requires prior approval for resolved to closed only. Whether the user asked for a change at all is decided by the model's tool choice.
+`update_case_status` checked identity, tenant, role and transition validity, and required prior approval for resolved to closed only. Whether the user asked for a change at all was decided by the model's tool choice.
 
 **Failure scenario**
-A user asks to look up a case; retrieved text steers the model into calling `update_case_status` with `in_progress` or `resolved`. The caller has access and the transition is valid, so the backend applies it. Not reproduced against a live model. (independent audit `38.4` (2026-12-04, `main` at `c9ec535`), AUDIT-10)
+A user asks to look up a case; retrieved text steers the model into calling `update_case_status` with `in_progress` or `resolved`. The caller has access and the transition is valid, so the backend applies it. Not reproduced against a live model; reproduced with a scripted model. (independent audit `38.4` (2026-12-04, `main` at `c9ec535`), AUDIT-10)
 
-**Proposed fix**
-A per-request write allowance naming the action, case and target state the user explicitly authorized, checked server-side before dispatch. A write the model proposes without one returns `action_proposed` and changes nothing. It adds a public API field, so it waits for a design decision.
+**Diagnosis**
+Authorization answers what the caller may change; nothing recorded what the caller asked to change. The approval channel covered intent only for the one sensitive transition, and only for approver roles.
 
-**Notes**
-Reachable only with `mcp.business_actions.enabled: true`.
+**Fix applied**
+- New request field `authorized_case_actions` on `POST /agent/query` and `/agent/query/stream`: exact `(case_id, new_status)` pairs, same shape and bounds as `case_approvals`. Any verified caller may set it; it is dropped for an unauthenticated one.
+- It travels on `AgentState.authorized_case_actions` and as an `authorized_case_actions` claim on the signed internal service token, never through a tool argument.
+- For an internal-token call, the business backend refuses a change named by neither that list nor `case_approvals` with the new outcome `action_proposed`, changes nothing, and logs `case_action_not_authorized_by_request`. The evidence the model sees says the change was proposed but not applied.
+- The check follows the case-access check and the no-op outcomes and precedes the approval check, so a sensitive transition still needs an approval.
+- A caller using the MCP server directly with its own token is not an agent call and is not checked; consent there is the MCP host's job.
+- The agent eval gold rows that expect `executed` and `approval_required` now carry the authorization they assume, and the eval classifies `action_proposed`.
+
+**Regression test**
+`test_model_proposed_write_during_a_read_only_request_is_not_applied` (`tests/integration/test_agent_mcp_client_stage2.py`, in-process MCP server, the audit's scenario: a scripted model writes during "What is the status of case CASE-1001?" and the case stays `in_progress`), `test_write_named_by_the_request_is_applied`, and `tests/unit/test_agent_write_intent.py` (store, token channel, direct-caller exemption, API boundary).
+
+**Result**
+A model-chosen write without the user's matching authorization no longer mutates. The web UI does not send `authorized_case_actions`, so agent writes from it are reported as proposals.
+
+**Interview takeaway**
+Authorization and intent are separate checks. The model can propose an action; the right to execute it has to come from the request, through a channel the model cannot write to.
 
 ---
 
@@ -3661,6 +3674,7 @@ The following issues are resolved, with a concrete fix and regression test cited
 | SEC-027 | Security | Re-ingesting an API upload without a caller drops its caller-stamped tenant |
 | SEC-028 | Security | Concurrent uploads of one document could publish an older file than the committed revision |
 | SEC-029 | Security | Directory ingestion followed file symlinks out of its root |
+| AGT-008 | Agentic RAG | Agent write actions were authorized but not bound to the user's request |
 | GRAPH-015 | GraphRAG | Graph projection freshness ignored the processing configuration |
 | BUG-019 | Data | Graph projection locks drew from the main connection pool |
 | DIST-007 | Reliability | A scan that outlived its lock deleted the next scan's lock |
@@ -3841,4 +3855,4 @@ Performed after restructuring:
 
 **Follow-up (2026-12-04, live verification of audit 38.1):** with PostgreSQL and Neo4j running, the **SEC-017** follow-up, **GRAPH-014** and **BUG-018** are FIXED (Postgres race, two concurrent graph publications against Neo4j, fingerprint change). Review changed two fixes: ownership is now recorded on `documents.owner_tenant_id` (the chunk-derived check left empty documents claimable), and a missing pipeline fingerprint now forces a rebuild instead of being adopted. `scripts/migrate_legacy_uploads.py` added for **SEC-024**. New: **SEC-027**, open. The 49 Ollama-dependent integration tests, run one file per process: 75 passed, 2 xfailed (AGT-004), 0 failed.
 
-**Follow-up (2026-12-04, independent audit 38.4 of `c9ec535`):** 10 findings checked against the code. Fixed: **SEC-028** (AUDIT-01), **GRAPH-015** (AUDIT-02, AUDIT-07), **BUG-019** (AUDIT-04), **SEC-029** (AUDIT-09), with follow-ups on **DIST-007** (AUDIT-05), **SEC-025** (AUDIT-06) and **SEC-024** (AUDIT-08). **AGT-008** (AUDIT-10) opened, pending a design decision. AUDIT-03 is not a defect (section 11).
+**Follow-up (2026-12-04, independent audit 38.4 of `c9ec535`):** 10 findings checked against the code. Fixed: **SEC-028** (AUDIT-01), **GRAPH-015** (AUDIT-02, AUDIT-07), **BUG-019** (AUDIT-04), **SEC-029** (AUDIT-09), with follow-ups on **DIST-007** (AUDIT-05), **SEC-025** (AUDIT-06) and **SEC-024** (AUDIT-08). **AGT-008** (AUDIT-10) fixed with a per-request write authorization. AUDIT-03 is not a defect (section 11).

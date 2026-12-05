@@ -26,9 +26,13 @@ system: the [Agentic RAG](agentic-rag.md) tool-calling path and the
 [MCP](mcp.md) server/client surface both sit on top of the same
 `RetrievalPipeline`/`AuthorizationContext` enforcement described above,
 never a parallel reimplementation. MCP's one write action
-(`update_case_status`) adds a control specific to that surface: a
-sensitive mutation requires an explicit, role-gated approval the LLM is
-structurally unable to self-grant; see [MCP](mcp.md#stage-3-update_case_status-the-first-write-action)
+(`update_case_status`) adds two controls specific to that surface. An
+agent write applies only when the request's `authorized_case_actions`
+names that exact change, so a model steered by retrieved text can propose
+a change but not make it (`outcome="action_proposed"`). A sensitive
+mutation additionally requires an explicit, role-gated approval the LLM is
+structurally unable to self-grant. Both are checked by the business
+backend from the signed internal token, not by the model; see [MCP](mcp.md#stage-3-update_case_status-the-first-write-action)
 for that design.
 
 Full design writeups:

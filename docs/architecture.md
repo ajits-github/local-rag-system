@@ -890,6 +890,15 @@ Registered only when `mcp.business_actions.enabled: true` (default
   on a token whose `sub`/`token_use` match `mint_internal_token`'s markers
   and whose embedded `roles` include an approval role. A direct MCP caller
   with an ordinary signed token can't self-approve.
+- **Writes are bound to the request.** The request's
+  `authorized_case_actions` (exact `(case_id, new_status)` pairs, any
+  verified caller, dropped otherwise) is stored on
+  `AgentState.authorized_case_actions` and carried as a claim on the
+  internal token. For an internal-token call, `update_case_status` refuses
+  a change named by neither that list nor `case_approvals` with
+  `action_proposed`, without mutating. The check follows the access check
+  and the no-op outcomes and precedes the approval check. A direct MCP
+  caller with its own token is not subject to it.
 - **One attempt per run.** After dispatching a tool in
   `WRITE_ACTION_TOOL_NAMES`, the tool loop ends regardless of outcome and
   goes to synthesis; `approval_required` is never retried.
