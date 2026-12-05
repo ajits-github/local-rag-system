@@ -501,25 +501,52 @@ class VectorStore(ABC):
         Returns
         -------
         str | None
-            Equal to the document's own `checksum` when its graph projection
-            is current; anything else means the projection is missing or stale.
+            The value last passed to `set_graph_checksum` (the graph
+            revision when one was given). Anything other than the caller's
+            expected revision means the projection is missing or stale.
         """
 
     @abstractmethod
-    def set_graph_checksum(self, document_id: str, checksum: str) -> None:
-        """Record that `checksum` was successfully projected into the graph.
+    def set_graph_checksum(
+        self,
+        document_id: str,
+        checksum: str,
+        *,
+        pipeline_fingerprint: str | None = None,
+        graph_revision: str | None = None,
+    ) -> None:
+        """Record that the document's current revision was successfully projected.
 
-        Implementations must record it only while `checksum` is still the
-        document's current checksum, so an older projection that finishes
-        late cannot mark a newer revision as projected.
+        Implementations must record it only while `checksum` (and, when
+        given, `pipeline_fingerprint`) still match the document's stored
+        values, so an older projection that finishes late cannot mark a
+        newer revision as projected.
 
         Parameters
         ----------
         document_id : str
             The document that was projected.
         checksum : str
-            The document checksum the projection was built from.
+            The content checksum the projection was built from.
+        pipeline_fingerprint : str | None, optional
+            The stored pipeline fingerprint the projection was built from.
+        graph_revision : str | None, optional
+            The value to record; `checksum` when omitted.
         """
+
+    def get_document_revision(self, document_id: str) -> tuple[str, str | None] | None:
+        """Return the document's stored `(checksum, pipeline_fingerprint)`, or `None` if absent.
+
+        Parameters
+        ----------
+        document_id : str
+            The document to look up.
+
+        Returns
+        -------
+        tuple[str, str | None] | None
+        """
+        raise NotImplementedError
 
     @contextmanager
     def graph_projection_lock(self, document_id: str) -> Iterator[None]:
@@ -533,6 +560,47 @@ class VectorStore(ABC):
             The document whose projection is being rebuilt.
         """
         yield
+
+    @contextmanager
+    def document_install_lock(self, document_id: str) -> Iterator[str | None]:
+        """Serialize publishing an upload's file, yielding the document's stored checksum.
+
+        The caller installs its file only if the yielded checksum is the one
+        its own ingestion committed, so an upload that lost a race never
+        overwrites a newer upload's file. The default takes no lock.
+
+        Parameters
+        ----------
+        document_id : str
+            The document whose file is being installed.
+
+        Yields
+        ------
+        str | None
+            The stored checksum, or `None` if the document no longer exists.
+        """
+        revision = self.get_document_revision(document_id)
+        yield revision[0] if revision else None
+
+    @contextmanager
+    def exclusive_lease(self, name: str) -> Iterator[bool]:
+        """Try to take a named, cross-process lease without waiting; yield whether it was taken.
+
+        The lease is held until the context exits, and released by the
+        backend if the holding process dies. The default always grants it,
+        which is only correct for a single process.
+
+        Parameters
+        ----------
+        name : str
+            The lease name.
+
+        Yields
+        ------
+        bool
+            `True` if this caller holds the lease.
+        """
+        yield True
 
     def get_document_pipeline_fingerprints(self, dataset_id: str) -> dict[str, str | None]:
         """Return each document's stored pipeline fingerprint, keyed by `source`.

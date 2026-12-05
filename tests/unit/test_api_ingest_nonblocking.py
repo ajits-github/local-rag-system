@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import httpx
@@ -37,6 +39,15 @@ from rag.api.main import app
 from rag.config import load_config
 
 
+class _GrantingInstallStore:
+    """Vector store double whose install lock reports this upload's checksum as stored."""
+
+    @contextmanager
+    def document_install_lock(self, document_id: str) -> Iterator[str]:
+        """Yield the checksum every fake ingest returns, so the install proceeds."""
+        yield "checksum-1"
+
+
 class _SlowFakePipeline:
     """IngestionPipeline double whose `ingest_file` blocks the calling thread briefly.
 
@@ -47,6 +58,8 @@ class _SlowFakePipeline:
     test proves.
     """
 
+    vectorstore = _GrantingInstallStore()
+
     def __init__(self, delay_seconds: float) -> None:
         self._delay_seconds = delay_seconds
         self.calls: list[dict[str, Any]] = []
@@ -54,7 +67,12 @@ class _SlowFakePipeline:
     def ingest_file(self, path, dataset_id, caller=None, source_override=None) -> dict[str, Any]:
         self.calls.append({"path": path, "dataset_id": dataset_id})
         time.sleep(self._delay_seconds)
-        return {"document_id": "doc-1", "chunks_written": 1, "changed": True}
+        return {
+            "document_id": "doc-1",
+            "chunks_written": 1,
+            "changed": True,
+            "checksum": "checksum-1",
+        }
 
 
 class _FakeVectorStore:

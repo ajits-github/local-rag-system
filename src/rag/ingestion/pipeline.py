@@ -59,6 +59,9 @@ _IMAGE_REFERENCE_RE = re.compile(r"!\[[^\]\[]*\]\(([^()\s]+)\)")
 # Bump when loader or cleaner output changes, so stored chunks are rebuilt.
 _PROCESSING_REVISION = 1
 
+# Bump when graph extraction code changes, so stored projections are rebuilt.
+_GRAPH_PROCESSING_REVISION = 1
+
 # Appended to a stored fingerprint when an image's vision description failed,
 # so the next ingest of the unchanged file retries the enrichment.
 _VISION_INCOMPLETE_SUFFIX = "+vision-incomplete"
@@ -81,11 +84,14 @@ class DiscoveredFiles(NamedTuple):
         incomplete, so deletion reconciliation must not run.
     ignored : int
         Hidden, temporary, or lock files skipped.
+    outside_root : int
+        Symlinked files whose target resolves outside the root; skipped.
     """
 
     files: list[Path]
     errors: list[str]
     ignored: int
+    outside_root: int = 0
 
 
 def is_ignored_name(name: str) -> bool:
@@ -100,9 +106,11 @@ def is_ignored_name(name: str) -> bool:
 def discover_files(root: Path, extensions: Iterable[str]) -> DiscoveredFiles:
     """Walk `root` for files with one of `extensions` (case-insensitive), recording errors.
 
-    Hidden directories and `is_ignored_name` files are skipped. Unlike
-    `Path.rglob`, an unreadable directory is reported in `errors` rather
-    than silently skipped.
+    Hidden directories and `is_ignored_name` files are skipped, and so is
+    any file whose resolved path is outside `root` (a symlink to a file
+    elsewhere). Directory symlinks are not followed. Unlike `Path.rglob`,
+    an unreadable directory is reported in `errors` rather than silently
+    skipped.
 
     Parameters
     ----------
@@ -117,9 +125,11 @@ def discover_files(root: Path, extensions: Iterable[str]) -> DiscoveredFiles:
         Eligible files, walk errors, and the ignored-file count.
     """
     wanted = {ext.lower() for ext in extensions}
+    resolved_root = root.resolve()
     files: list[Path] = []
     errors: list[str] = []
     ignored = 0
+    outside_root = 0
 
     def on_error(exc: OSError) -> None:
         errors.append(f"{type(exc).__name__}: {exc.filename}")
@@ -130,8 +140,16 @@ def discover_files(root: Path, extensions: Iterable[str]) -> DiscoveredFiles:
             if is_ignored_name(name):
                 ignored += 1
             elif Path(name).suffix.lower() in wanted:
-                files.append(root / (Path(dirpath) / name).relative_to(root))
-    return DiscoveredFiles(files, errors, ignored)
+                candidate = root / (Path(dirpath) / name).relative_to(root)
+                if not candidate.resolve().is_relative_to(resolved_root):
+                    outside_root += 1
+                    logger.warning(
+                        "ingestion_file_outside_root",
+                        extra={"path": str(candidate), "root": str(root)},
+                    )
+                    continue
+                files.append(candidate)
+    return DiscoveredFiles(files, errors, ignored, outside_root)
 
 
 def file_category(root: Path, file_path: Path) -> str | None:
@@ -283,6 +301,7 @@ class IngestionPipeline:
                     )
                 )
             )
+        self._graph_fingerprint = self._compute_graph_fingerprint()
 
     @property
     def vectorstore(self) -> VectorStore:
@@ -315,6 +334,33 @@ class IngestionPipeline:
             ),
         }
         encoded = json.dumps(identity, sort_keys=True, default=str).encode()
+        return hashlib.sha256(encoded).hexdigest()
+
+    def _compute_graph_fingerprint(self) -> str:
+        """Hash the graph extraction settings, prompt, and model that shape projected facts."""
+        generation = self._config.generation
+        template = self._graph_extraction_template
+        identity = {
+            "revision": _GRAPH_PROCESSING_REVISION,
+            "extraction": self._config.graph.extraction.model_dump(mode="json"),
+            "prompt": template.model_dump(mode="json") if template is not None else None,
+            "llm": (
+                [
+                    generation.provider,
+                    generation.model_name,
+                    generation.temperature,
+                    generation.seed,
+                ]
+                if self._graph_llm is not None
+                else None
+            ),
+        }
+        encoded = json.dumps(identity, sort_keys=True, default=str).encode()
+        return hashlib.sha256(encoded).hexdigest()
+
+    def _graph_revision(self, checksum: str, pipeline_fingerprint: str) -> str:
+        """Return the value recorded for a complete projection of one stored revision."""
+        encoded = json.dumps([checksum, pipeline_fingerprint, self._graph_fingerprint]).encode()
         return hashlib.sha256(encoded).hexdigest()
 
     def reset_graph(self, dataset_id: str) -> None:
@@ -397,7 +443,8 @@ class IngestionPipeline:
         Returns
         -------
         dict[str, Any]
-            ``{"document_id", "chunks_written", "changed"}``.
+            ``{"document_id", "chunks_written", "changed", "checksum"}``;
+            `checksum` is the value this call found or committed.
 
         Raises
         ------
@@ -440,10 +487,12 @@ class IngestionPipeline:
             allowed_roles=raw_document.allowed_roles,
             classification=raw_document.classification,
         )
+        stored: DocumentGovernance | None = None
+        if on_tenant_mismatch == "reject" or self._writer.vision_provider is not None:
+            stored = self._vectorstore.get_document_governance_record(document_id)
         # Checked even for unchanged bytes, so a refused caller gets the same
         # answer either way; the write below repeats it under the row lock.
         if on_tenant_mismatch == "reject":
-            stored = self._vectorstore.get_document_governance_record(document_id)
             try:
                 resolve_document_governance(document_id, stored, requested, "reject")
             except DocumentOwnershipConflict as exc:
@@ -461,12 +510,20 @@ class IngestionPipeline:
                 },
             )
             self._repair_graph_projection(raw_document, document_id, dataset_id, category, checksum)
-            return {"document_id": document_id, "chunks_written": 0, "changed": False}
+            return {
+                "document_id": document_id,
+                "chunks_written": 0,
+                "changed": False,
+                "checksum": checksum,
+            }
 
         cleaned = self._cleaner.clean(raw_document.content)
         chunk_spans = self._chunker.split(cleaned, source_type=raw_document.source_type)
+        # Enrichment (the vision cache key) uses the governance the write will
+        # keep, not the request's; the write re-resolves it under the row lock.
+        effective = resolve_document_governance(document_id, stored, requested, "preserve")
         chunks, vision_failures = self._writer.write_with_status(
-            raw_document,
+            raw_document.model_copy(update=effective.model_dump()),
             document_id,
             chunk_spans,
             dataset_id=dataset_id,
@@ -505,9 +562,14 @@ class IngestionPipeline:
         # Runs after the Postgres commit. Postgres is the source of truth, and a
         # graph failure never fails this ingestion.
         self._run_graph_extraction(
-            raw_document, document_id, dataset_id, category, checksum, chunks
+            raw_document, document_id, dataset_id, category, checksum, chunks, stored_fingerprint
         )
-        return {"document_id": document_id, "chunks_written": len(chunks), "changed": True}
+        return {
+            "document_id": document_id,
+            "chunks_written": len(chunks),
+            "changed": True,
+            "checksum": checksum,
+        }
 
     @staticmethod
     def _tenant_mismatch_policy(
@@ -583,7 +645,8 @@ class IngestionPipeline:
         """Re-project an unchanged document whose recorded graph checksum is behind.
 
         Covers a graph write that failed after the vector commit, a graph-only
-        reset, and graph extraction enabled after the document was ingested.
+        reset, graph extraction enabled after the document was ingested, and
+        a changed graph extraction configuration or prompt.
         Uses the stored chunks, so nothing is re-embedded, and their
         lifecycle metadata rather than the current request's;
         `_run_graph_extraction` applies the recorded access governance.
@@ -591,7 +654,9 @@ class IngestionPipeline:
         if not self._graph_extraction_active():
             return
         try:
-            if self._vectorstore.get_graph_checksum(document_id) == checksum:
+            # An unchanged document's stored fingerprint is the current one.
+            expected = self._graph_revision(checksum, self._pipeline_fingerprint)
+            if self._vectorstore.get_graph_checksum(document_id) == expected:
                 return
             chunks = self._vectorstore.get_chunks_by_source(raw_document.source, dataset_id)
         except Exception:
@@ -614,7 +679,13 @@ class IngestionPipeline:
             extra={"document_id": document_id, "dataset_id": dataset_id, "chunks": len(chunks)},
         )
         self._run_graph_extraction(
-            raw_document, document_id, dataset_id, category, checksum, chunks
+            raw_document,
+            document_id,
+            dataset_id,
+            category,
+            checksum,
+            chunks,
+            self._pipeline_fingerprint,
         )
 
     def _run_graph_extraction(
@@ -625,6 +696,7 @@ class IngestionPipeline:
         category: str | None,
         checksum: str,
         chunks: list[Chunk],
+        pipeline_fingerprint: str,
     ) -> GraphExtractionStats | None:
         """Run graph extraction for one document. Returns `None` when graph extraction is disabled.
 
@@ -638,11 +710,13 @@ class IngestionPipeline:
         `_repair_graph_projection`).
 
         Runs under `VectorStore.graph_projection_lock` and only while
-        `checksum` is still the document's stored checksum, so an older
-        ingestion that reaches this stage late cannot replace a newer
-        revision's projection. The owner, roles, and classification are
-        read from the document record under that lock, never taken from
-        the request, and a document with none recorded is not projected.
+        `checksum` and `pipeline_fingerprint` are still the document's
+        stored values, so an older ingestion that reaches this stage late,
+        including one with the same bytes but an older processing
+        configuration, cannot replace a newer revision's projection. The
+        owner, roles, and classification are read from the document record
+        under that lock, never taken from the request, and a document with
+        none recorded is not projected.
 
         Returns
         -------
@@ -655,8 +729,8 @@ class IngestionPipeline:
         assert self._graph_client is not None and self._graph_writer is not None
         try:
             with self._vectorstore.graph_projection_lock(document_id):
-                current = self._vectorstore.get_document_checksums_by_id([document_id], dataset_id)
-                if current.get(document_id) != checksum:
+                revision = self._vectorstore.get_document_revision(document_id)
+                if revision != (checksum, pipeline_fingerprint):
                     logger.info(
                         "graph_projection_superseded",
                         extra={"document_id": document_id, "dataset_id": dataset_id},
@@ -671,7 +745,13 @@ class IngestionPipeline:
                     return None
                 raw_document = raw_document.model_copy(update=governance.model_dump())
                 return self._project_document(
-                    raw_document, document_id, dataset_id, category, checksum, chunks
+                    raw_document,
+                    document_id,
+                    dataset_id,
+                    category,
+                    checksum,
+                    chunks,
+                    pipeline_fingerprint,
                 )
         except Exception:
             logger.warning("Graph extraction failed for %s", document_id, exc_info=True)
@@ -685,6 +765,7 @@ class IngestionPipeline:
         category: str | None,
         checksum: str,
         chunks: list[Chunk],
+        pipeline_fingerprint: str,
     ) -> GraphExtractionStats:
         """Write one document's graph projection; the caller holds its projection lock."""
         assert self._graph_client is not None and self._graph_writer is not None
@@ -721,7 +802,12 @@ class IngestionPipeline:
             chunks=chunks,
         )
         if stats.complete:
-            self._vectorstore.set_graph_checksum(document_id, checksum)
+            self._vectorstore.set_graph_checksum(
+                document_id,
+                checksum,
+                pipeline_fingerprint=pipeline_fingerprint,
+                graph_revision=self._graph_revision(checksum, pipeline_fingerprint),
+            )
         else:
             logger.warning("Graph projection incomplete for %s", document_id)
         return stats

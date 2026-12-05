@@ -196,17 +196,19 @@ ingestion:
 
 Each round, per source:
 
-1. Takes an in-process lock and a lock file in `state_dir` that records a
-   random owner token. A second trigger reports `locked` and does nothing;
-   a lock file older than `lock_stale_seconds` is taken over (renamed
-   aside first, and put back if it turns out to be a fresh lock), and a
-   running scan refreshes it. A scan deletes the lock only if it still
-   carries its own token, so a stalled scan that was taken over never
-   removes its successor's lock.
+1. Takes an in-process lock and a Postgres session advisory lock
+   (`VectorStore.exclusive_lease`) on a dedicated connection. A second
+   trigger, in this or another process, reports `locked` and does
+   nothing. Postgres releases the lease when the holding connection
+   closes, so a crashed scanner never leaves one behind and there is no
+   stale-lock takeover.
 2. Checks the directory exists and is readable, else `root_unavailable`.
 3. Walks it (hidden entries, `~$`/`.#` lock files and `*.tmp`/`*.swp`-style
-   temporaries skipped; extensions matched case-insensitively). Files
-   modified within `settle_seconds` are deferred.
+   temporaries skipped; extensions matched case-insensitively). A file whose
+   resolved path is outside the root, such as a symlink to a file elsewhere,
+   is skipped and logged as `ingestion_file_outside_root`; directory
+   symlinks are not followed. Files modified within `settle_seconds` are
+   deferred.
 4. Skips a file whose stored checksum equals its sha256 without loading it,
    when no vision provider or graph projection makes the checksum differ
    from the plain file digest and the stored `pipeline_fingerprint` matches

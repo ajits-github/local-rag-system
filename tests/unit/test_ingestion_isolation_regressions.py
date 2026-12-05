@@ -21,7 +21,7 @@ from rag.config import load_config
 from rag.ingestion.asset_paths import resolve_contained_asset
 from rag.ingestion.governance import IngestCallerContext, IngestGovernanceError
 from rag.ingestion.pipeline import IngestionPipeline
-from rag.ingestion.writer import Writer
+from rag.ingestion.writer import Writer, vision_cache_prompt_key
 from rag.schemas import Chunk, ChunkSpan
 from rag.vectorstore.base import (
     DocumentGovernance,
@@ -372,6 +372,26 @@ def test_same_image_and_alt_text_is_not_shared_across_tenants(tmp_path: Path):
     _write_image_doc(writer, tmp_path, "Architecture", "tenant_a")
 
     assert [alt for _, alt in vision.calls] == ["Architecture", "Architecture"]
+
+
+def test_callerless_reingest_keys_the_vision_cache_to_the_stored_owner(tmp_path: Path):
+    """AUDIT-06: enrichment uses the owner the write keeps, not the request's missing tenant."""
+    (tmp_path / "chart.png").write_bytes(b"\x89PNG chart")
+    doc = tmp_path / "doc.md"
+    doc.write_text(
+        '---\ntenant_id: "tenant_a"\n---\n\n# Report\n\n![Architecture](chart.png)\n',
+        encoding="utf-8",
+    )
+    store = _PgLikeStore()
+    pipeline = _pipeline(store, vision=_Vision())
+    pipeline.ingest_file(doc, "ds")
+    store.image_cache.clear()
+
+    doc.write_text("# Report v2\n\n![Architecture](chart.png)\n", encoding="utf-8")
+    assert pipeline.ingest_file(doc, "ds")["changed"] is True
+
+    expected = vision_cache_prompt_key("v1", "Architecture", "tenant_a")
+    assert [key[3] for key in store.image_cache] == [expected]
 
 
 # --- Finding 9: a transient vision failure is retried --------------------------

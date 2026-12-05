@@ -382,10 +382,34 @@ The first version let a row with no fingerprint *adopt* the current one without 
 `test_embedding_model_change_reembeds_an_unchanged_file`, `test_unchanged_configuration_keeps_the_unchanged_shortcut`, `test_row_without_a_fingerprint_is_rebuilt_not_assumed_compatible`, `test_fingerprint_tracks_chunking_and_vision_configuration` (`tests/unit/test_ingestion_isolation_regressions.py`); `test_document_built_with_another_pipeline_fingerprint_is_reingested` (`tests/unit/test_ingestion_scheduler.py`). Against PostgreSQL: `test_pipeline_fingerprint_change_and_unknown_fingerprint_rebuild` (model A to model B re-embeds; a NULL fingerprint re-embeds).
 
 **Notes**
-Migration: run `scripts/init_db.py`. Every existing row has a NULL fingerprint, so its next ingest rebuilds it once (chunking, embedding, and, with graph extraction on, the graph projection). Documents that are never re-ingested, notably API uploads, keep serving their old vectors with a NULL fingerprint; list them with `SELECT dataset_id, count(*) FROM documents WHERE pipeline_fingerprint IS NULL GROUP BY 1`. Retrieval does not refuse mixed vectors. See [the upgrade procedure](docs/topics/ingestion.md#upgrading-an-existing-database). Rollback: older code ignores the column. Loader code changes are covered only when someone bumps `_PROCESSING_REVISION`.
+Migration: run `scripts/init_db.py`. Every existing row has a NULL fingerprint, so its next ingest rebuilds it once (chunking, embedding, and, with graph extraction on, the graph projection). Documents that are never re-ingested, notably API uploads, keep serving their old vectors with a NULL fingerprint; list them with `SELECT dataset_id, count(*) FROM documents WHERE pipeline_fingerprint IS NULL GROUP BY 1`. Retrieval does not refuse mixed vectors. See [the upgrade procedure](docs/topics/ingestion.md#upgrading-an-existing-database). Rollback: older code ignores the column. Loader code changes are covered only when someone bumps `_PROCESSING_REVISION`. The fingerprint holds the embedding model's name, not a digest of its weights, so a model re-downloaded under an unchanged name can be a different revision (audit `38.4`, AUDIT-07); pin model revisions outside this check. Graph extraction settings have their own fingerprint (**GRAPH-015**).
 
 **Interview takeaway**
 "Unchanged input" is not "unchanged output". Version the transformation as well as the data.
+
+---
+
+### BUG-019: Graph projection locks drew from the main connection pool
+
+**Status:** FIXED
+**Severity:** MAJOR (with graph extraction on)
+**Area:** Data / connection management
+**Affected code:** `PgVectorStore.graph_projection_lock`, `PgVectorStore.__init__` (`coordination_maxconn`)
+
+**Problem**
+**GRAPH-014**'s advisory lock held a main-pool connection for a whole projection, LLM calls included, while the projection needed further connections from that pool. `ThreadedConnectionPool` raises `PoolError` when it is empty instead of waiting.
+
+**Failure scenario**
+With `vectorstore.maxconn: 1`, every projection failed on its first nested query, and the failure was logged and swallowed, so the graph silently stopped updating. With the default of 10, ten concurrent graph uploads would leave `/query` and `/health` failing with `connection pool exhausted`. (independent audit `38.4` (2026-12-04, `main` at `c9ec535`), AUDIT-04)
+
+**Fix applied**
+Projection locks use a separate coordination pool (`vectorstore.coordination_maxconn`, default 4, with no `statement_timeout`, so a lock wait cannot time out). A semaphore of the same size makes a further projection wait for a slot rather than fail, which also bounds concurrent graph extraction independently of HTTP concurrency.
+
+**Regression test**
+`test_projection_lock_leaves_the_main_pool_free_for_nested_queries`, `test_projections_beyond_the_lock_pool_wait_instead_of_failing` (`tests/unit/test_publication_and_containment_regressions.py`, with a pool double that raises like the real one). Against PostgreSQL, `test_projection_lock_with_a_one_connection_main_pool` and `test_concurrent_projections_leave_retrieval_available` (every lock slot held and one more queued, while health checks and reads keep working).
+
+**Interview takeaway**
+A lock that holds a pooled resource while needing the same pool fails exactly under load. Give long-held coordination its own bounded pool.
 
 ---
 
@@ -954,7 +978,9 @@ Uploads go to `UPLOAD_DIR/<slug>-<sha256(dataset_id)[:12]>/<basename>`, one cont
 **Notes**
 Migration: documents uploaded before this change keep their old `source` (`data/uploads/<name>`), and re-uploading one would create a second document. `scripts/migrate_legacy_uploads.py` (dry run unless `--apply`) rewrites each legacy document's `source` in place, keeping its `document_id`, chunks, and embeddings, and copies its file into the dataset directory only when the bytes match the stored checksum. A `foreign_bytes` result means the shared file now holds another dataset's upload: that original is already lost on disk (its chunks are intact) and must be re-uploaded. The dev database showed the collision for real: two smoke-test datasets' documents both pointed at one `data/uploads/password-policy.md`. Test: `test_legacy_upload_migration_keeps_identity_and_never_copies_foreign_bytes`. Procedure: [Upgrading an existing database](docs/topics/ingestion.md#upgrading-an-existing-database).
 
-Two concurrent same-tenant uploads of one file can still install files out of order relative to the database commit; that window is bounded like **SEC-007**.
+Concurrent uploads installing out of order relative to the database commit: fixed by **SEC-028**.
+
+**Follow-up (audit `38.4`, AUDIT-08):** the migration copied referenced assets even for a `foreign_bytes` or `missing` document, and did not contain anchors, so a stored `../` anchor was followed. Assets are now copied only for a verified document and only when the anchor resolves inside both the old and the new directory (`resolve_contained_asset`); any other existing asset is listed under `assets_quarantined` for manual review. Tests: `test_migration_quarantines_an_anchor_that_escapes_the_upload_directory`, `test_migration_copies_no_assets_for_a_document_that_failed_verification`. A verified document's shared assets remain unverified, since no asset checksums exist, which `assets_unverified` keeps saying.
 
 ---
 
@@ -976,6 +1002,8 @@ The stored `prompt_version` key becomes `<prompt_version>|ctx=<sha256(tenant_id,
 
 **Regression test**
 `test_same_image_with_different_alt_text_is_described_separately`, `test_same_image_and_alt_text_is_not_shared_across_tenants` in `tests/unit/test_ingestion_isolation_regressions.py`.
+
+**Follow-up (audit `38.4`, AUDIT-06):** the key used the request's tenant, while the write keeps the stored owner (**SEC-027**), so a caller-less re-ingest of tenant A's document described its images under the shared (`None`) key. With a vision provider configured, `ingest_file` now reads the stored governance first and enriches with the governance the write will keep. Test: `test_callerless_reingest_keys_the_vision_cache_to_the_stored_owner`. An administrative owner change that commits between that read and the chunk write leaves those descriptions keyed to the previous owner; the description itself depends only on the same image bytes and alt text.
 
 ---
 
@@ -1053,6 +1081,55 @@ Verified against PostgreSQL, Neo4j and Ollama. Full integration suite with Ollam
 
 **Interview takeaway**
 Treat governance as state of the resource, not a parameter of each write. Once the owner is recorded and resolved under the same row lock as the write, a missing identity can only ever keep what is there, and changing ownership becomes an explicit, audited operation.
+
+### SEC-028: Concurrent uploads of one document could publish an older file than the committed revision
+
+**Status:** FIXED
+**Severity:** MAJOR
+**Area:** Security / upload storage integrity
+**Affected code:** `api/routers/ingest.py:_ingest_upload_atomically`/`_install_if_current`, `VectorStore.document_install_lock`
+
+**Problem**
+An upload's file and extracted assets were installed after its database commit, with nothing linking the two steps, so two uploads of one document could commit in one order and install in the other.
+
+**Failure scenario**
+Upload A commits, upload B commits and installs, then A installs: the database holds B's chunks and checksum while `data/uploads` serves A's bytes and images. **SEC-024** recorded this window as open. (independent audit `38.4` (2026-12-04, `main` at `c9ec535`), AUDIT-01)
+
+**Fix applied**
+The install runs under a per-document Postgres transaction advisory lock (`document-install:<id>`) and only if the document's stored checksum is still the one this upload committed; `ingest_file` now returns that `checksum`. A superseded upload logs `upload_install_superseded` and discards its staging directory. Immutable per-revision storage, the audit's suggestion, was not needed to keep disk and database in agreement.
+
+**Regression test**
+`test_superseded_upload_does_not_overwrite_the_newer_file`, `test_current_upload_installs_its_file_and_assets` (`tests/unit/test_publication_and_containment_regressions.py`). Against PostgreSQL, `test_superseded_upload_install_keeps_file_and_database_in_agreement`: A commits, B commits and installs, A installs; the file and the stored checksum both stay at B.
+
+**Notes**
+A crash between commit and install still leaves the database one step ahead (**SEC-007**); a retry heals it.
+
+**Interview takeaway**
+When two stores are updated in sequence, fence the second write: check that your revision is still current at the moment you publish.
+
+---
+
+### SEC-029: Directory ingestion followed file symlinks out of its root
+
+**Status:** FIXED
+**Severity:** MODERATE (when untrusted users can write to a scanned directory)
+**Area:** Security / ingestion containment
+**Affected code:** `ingestion/pipeline.py:discover_files` (scheduler and `ingest_path`)
+
+**Problem**
+**SEC-023** contained image references, but document discovery is a separate path. `os.walk` does not descend into directory symlinks, yet a symlink to a single file still appears among its `filenames` and was ingested.
+
+**Failure scenario**
+Anyone able to create a link inside a scanned directory (`kb/notes.md -> /srv/private/secrets.md`) gets the target indexed under that source's dataset and tenant, retrievable by its readers. (independent audit `38.4` (2026-12-04, `main` at `c9ec535`), AUDIT-09)
+
+**Fix applied**
+A discovered file's resolved path must lie inside the resolved root; anything else is skipped, counted in `DiscoveredFiles.outside_root` and logged as `ingestion_file_outside_root`. Links between files under the root still work. A previously ingested escaping link now counts as missing, so the scheduler's guarded deletion removes it.
+
+**Regression test**
+`test_file_symlink_outside_the_root_is_never_discovered`, `test_file_symlink_inside_the_root_is_still_discovered` (`tests/unit/test_publication_and_containment_regressions.py`). They need symlink support, so they skip on a Windows host without it and run in CI on Linux.
+
+**Interview takeaway**
+Containment has to hold on every path that turns a name into bytes, not only the one an earlier fix looked at.
 
 ---
 
@@ -1207,6 +1284,8 @@ The lock file records a random owner token; release deletes it only if the token
 
 **Notes**
 A and B still overlap once A's lock is taken over; without fencing tokens that is inherent to leases. Ingestion is race-safe per document, so the cost is duplicate work (**PROD-006**).
+
+**Follow-up (audit `38.4`, AUDIT-05):** the token check and `unlink` were still separate steps, the heartbeat refreshed the file without checking its owner, and takeover briefly removed the lock path. The file lock is replaced by `VectorStore.exclusive_lease`: `pg_try_advisory_lock` on a dedicated connection outside both pools, held for the round and released when that connection closes. A crashed scanner therefore frees it, and there is no stale takeover, heartbeat or `lock_stale_seconds`. The earlier objection (two hosts with different databases) does not apply, since such hosts do not share documents either. Tests: `test_held_lease_skips_the_round`, `test_lease_is_released_after_the_round`, `test_unavailable_lease_reports_error_without_scanning` (`tests/unit/test_ingestion_scheduler.py`); against PostgreSQL, `test_scan_lease_is_exclusive_and_released_when_its_holder_dies` (a second scanner is refused, and terminating the holder's backend frees the lease). The three file-lock tests above were removed with the code they tested. A scanner whose connection drops mid-round loses the lease while still running; the cost is still duplicate work.
 
 ---
 
@@ -1870,7 +1949,34 @@ Projection of one document runs under a Postgres session advisory lock (`pg_advi
 `test_late_projection_of_an_older_revision_is_refused`, `test_graph_checksum_is_not_advanced_for_a_revision_that_is_no_longer_current` (`tests/unit/test_graph_projection_retry.py`). Against PostgreSQL and a live Neo4j, with two concurrent ingestions of one document (`tests/integration/test_ingestion_concurrency_pg.py`): `test_newer_revision_waits_for_an_in_flight_projection_then_wins` (V2 commits while V1 projects; V2 blocks on the lock; order `v1-start, v1-end, v2-start, v2-end`; final `graph_checksum` and Neo4j `Document.checksum` both V2) and `test_late_older_revision_skips_publication_after_newer_one` (V1 stalls before the lock, V2 publishes, V1 then projects nothing). Also `test_graph_checksum_only_advances_for_the_current_revision`, `test_graph_projection_lock_excludes_a_second_holder`, and the updated `test_graph_checksum_set_read_and_clear`. Stable over four consecutive runs.
 
 **Notes**
-The lock holds one pooled connection for the length of a projection, which can be long with LLM extraction (pool default 5). Publication is still not atomic inside Neo4j; a crash mid-projection leaves partial facts that the next repair replaces (**BUG-015**).
+The lock's connection comes from a separate coordination pool (**BUG-019**), and the fence also compares the processing fingerprint (**GRAPH-015**). Publication is still not atomic inside Neo4j; a crash mid-projection leaves partial facts that the next repair replaces (**BUG-015**).
+
+---
+
+### GRAPH-015: Graph projection freshness ignored the processing configuration
+
+**Status:** FIXED
+**Severity:** MODERATE
+**Area:** GraphRAG / ingestion consistency
+**Affected code:** `IngestionPipeline._graph_revision`/`_compute_graph_fingerprint`/`_run_graph_extraction`, `PgVectorStore.set_graph_checksum`/`get_document_revision`
+
+**Problem**
+**GRAPH-014**'s fence and the recorded `graph_checksum` were both the content checksum, so neither noticed a change in how a document was processed.
+
+**Failure scenario**
+Two ingesters with different chunking configurations process the same bytes; the one with the older configuration reaches graph publication last, passes the checksum check, and replaces the projection with facts from chunks that are no longer stored. Separately, changing the extraction prompt, model or `min_confidence`, or turning LLM extraction on, left every unchanged document's projection as it was, because its `graph_checksum` still matched. (independent audit `38.4` (2026-12-04, `main` at `c9ec535`), AUDIT-02 and AUDIT-07)
+
+**Fix applied**
+A graph fingerprint hashes `graph.extraction`, the loaded extraction prompt, the extraction model (when LLM extraction is on) and a manual `_GRAPH_PROCESSING_REVISION`. The recorded value is now a graph revision: sha256 of the content checksum, the stored pipeline fingerprint and the graph fingerprint. Under the projection lock, publication proceeds only while the stored `(checksum, pipeline_fingerprint)` is still the one the chunks came from, and `set_graph_checksum` repeats that check in its `UPDATE`. A graph-only change makes the next unchanged re-ingest re-project from stored chunks, with no re-embedding.
+
+**Regression test**
+`test_late_projection_with_the_same_bytes_but_an_older_pipeline_is_refused`, `test_graph_config_change_reprojects_without_reembedding`, `test_graph_fingerprint_covers_the_extraction_prompt_and_model` (`tests/unit/test_graph_projection_retry.py`); the fingerprint clause of `test_graph_checksum_only_advances_for_the_current_revision` against PostgreSQL. **GRAPH-014**'s two live-Neo4j ordering tests pass with the new revision value.
+
+**Notes**
+Upgrade: every existing `graph_checksum` holds a plain content checksum, so each document is re-projected once on its next ingest, from stored chunks. Extraction code changes are covered only when someone bumps `_GRAPH_PROCESSING_REVISION`.
+
+**Interview takeaway**
+A fence is only as good as the revision it compares. If derived data depends on code and configuration, they belong in the revision too.
 
 ---
 
@@ -2527,6 +2633,41 @@ The trigger is the PostgreSQL container running pinned at its 1 GiB limit (const
 
 **Interview takeaway**
 Check the infrastructure before filing a tool bug: one row of a green-looking report can be a database restart. A report that hides the error text behind a safe label also needs a log line to find the cause.
+
+---
+
+### AGT-008: Agent write actions were authorized but not bound to the user's request
+
+**Status:** FIXED
+**Severity:** MODERATE (business actions off by default; the case store is synthetic)
+**Area:** Agentic RAG / action authorization
+**Affected code:** `mcp/business/store.py:update_case_status`, `mcp/business/approvals.py`, `agent/mcp_client.py:mint_internal_token`, `api/routers/agent_query.py`
+
+**Problem**
+`update_case_status` checked identity, tenant, role and transition validity, and required prior approval for resolved to closed only. Whether the user asked for a change at all was decided by the model's tool choice.
+
+**Failure scenario**
+A user asks to look up a case; retrieved text steers the model into calling `update_case_status` with `in_progress` or `resolved`. The caller has access and the transition is valid, so the backend applies it. Not reproduced against a live model; reproduced with a scripted model. (independent audit `38.4` (2026-12-04, `main` at `c9ec535`), AUDIT-10)
+
+**Diagnosis**
+Authorization answers what the caller may change; nothing recorded what the caller asked to change. The approval channel covered intent only for the one sensitive transition, and only for approver roles.
+
+**Fix applied**
+- New request field `authorized_case_actions` on `POST /agent/query` and `/agent/query/stream`: exact `(case_id, new_status)` pairs, same shape and bounds as `case_approvals`. Any verified caller may set it; it is dropped for an unauthenticated one.
+- It travels on `AgentState.authorized_case_actions` and as an `authorized_case_actions` claim on the signed internal service token, never through a tool argument.
+- For an internal-token call, the business backend refuses a change named by neither that list nor `case_approvals` with the new outcome `action_proposed`, changes nothing, and logs `case_action_not_authorized_by_request`. The evidence the model sees says the change was proposed but not applied.
+- The check follows the case-access check and the no-op outcomes and precedes the approval check, so a sensitive transition still needs an approval.
+- A caller using the MCP server directly with its own token is not an agent call and is not checked; consent there is the MCP host's job.
+- The agent eval gold rows that expect `executed` and `approval_required` now carry the authorization they assume, and the eval classifies `action_proposed`.
+
+**Regression test**
+`test_model_proposed_write_during_a_read_only_request_is_not_applied` (`tests/integration/test_agent_mcp_client_stage2.py`, in-process MCP server, the audit's scenario: a scripted model writes during "What is the status of case CASE-1001?" and the case stays `in_progress`), `test_write_named_by_the_request_is_applied`, and `tests/unit/test_agent_write_intent.py` (store, token channel, direct-caller exemption, API boundary).
+
+**Result**
+A model-chosen write without the user's matching authorization no longer mutates. The web UI does not send `authorized_case_actions`, so agent writes from it are reported as proposals.
+
+**Interview takeaway**
+Authorization and intent are separate checks. The model can propose an action; the right to execute it has to come from the request, through a channel the model cannot write to.
 
 ---
 
@@ -3405,7 +3546,7 @@ A directory ingest now skips hidden directories and lock/swap files, and matches
 **Problem**
 The opt-in scheduler (disabled by default) has known limits:
 
-- Locking is an in-process lock plus an exclusive, token-owned lock file (see **DIST-007**). Two hosts scanning one share, or a stalled scan whose stale lock was taken over, can overlap; ingestion itself is race-safe, so the cost is duplicate work.
+- Locking is an in-process lock plus a Postgres advisory lease per source (see **DIST-007**). Scanners sharing a database do not overlap; one whose connection drops mid-round loses the lease while still working. Ingestion itself is race-safe, so the cost is duplicate work.
 - A rename is processed as delete plus add (new `document_id`), and `supersedes` links naming the old filename break. Renames are only counted (`probable_renames`).
 - Between ingesting a new file and deleting a removed one, both are briefly searchable.
 - The Prometheus counters live in the scheduler's own process, which serves no `/metrics`; logs and the manifest are the durable record.
@@ -3531,6 +3672,11 @@ The following issues are resolved, with a concrete fix and regression test cited
 | SEC-025 | Security | Vision descriptions were cached without the alt text or tenant that shaped them |
 | SEC-026 | Security | A correctly signed JWT without `exp` was valid forever |
 | SEC-027 | Security | Re-ingesting an API upload without a caller drops its caller-stamped tenant |
+| SEC-028 | Security | Concurrent uploads of one document could publish an older file than the committed revision |
+| SEC-029 | Security | Directory ingestion followed file symlinks out of its root |
+| AGT-008 | Agentic RAG | Agent write actions were authorized but not bound to the user's request |
+| GRAPH-015 | GraphRAG | Graph projection freshness ignored the processing configuration |
+| BUG-019 | Data | Graph projection locks drew from the main connection pool |
 | DIST-007 | Reliability | A scan that outlived its lock deleted the next scan's lock |
 | RET-015 | Retrieval | A shared document joined two tenants' version families, hiding one tenant's current version |
 | GRAPH-014 | GraphRAG | An older ingestion's late graph projection could replace a newer revision's |
@@ -3652,6 +3798,7 @@ A handful of original entries describe a measured tradeoff or a confirmed-correc
 - **"Retrieval metrics and generation metrics moved in different directions"**: a measurement-interpretation finding (Recall ≠ precision ≠ faithfulness ≠ correctness), resolved by measuring each separately via `reference_contexts`. Treat as **EVAL-008**, FIXED, MODERATE, Area: Evaluation.
 - **"An injected claim led the answer, although the right value was retrieved"**: filed as **SEC-014** conceptually (an injection/trust-conflict resolution gap), FIXED via an explicit synthesis-prompt rule plus evidence reordering. Area: Security / Agentic RAG boundary.
 - **"A working vision provider did not improve answers, because the model was weak"**: **MULTI-002** in the summary table above; ACCEPTED LIMITATION, MINOR. A model-capability finding, not an integration defect; the integration itself (provider, cache, retrieval, citation) was confirmed working correctly.
+- **"Scheduled ingestion skipped graph repair after a Neo4j outage"** (audit `38.4`, AUDIT-03; also finding 7 of audit `38.1`): not a defect. With graph extraction active, `checksum_is_file_digest` is False, so both scheduler skip shortcuts are disabled and every file goes through `ingest_file`, whose unchanged path runs `_repair_graph_projection`. Guarded by `test_scheduler_repairs_a_projection_lost_to_a_graph_outage`.
 
 ---
 
@@ -3707,3 +3854,5 @@ Performed after restructuring:
 **Follow-up (2026-12-04, independent audit 38.1 of `7fbd29e`):** 12 findings checked against the code. Confirmed and fixed: **SEC-023** (2), **SEC-024** (3), **RET-015** (6), **SEC-025** (8), the **MULTI-003** retry follow-up (9), **DIST-007** (10), **SEC-026** (11). Confirmed, fixed, and awaiting their Postgres integration run (`tests/integration/test_ingestion_concurrency_pg.py`): the **SEC-017** follow-up (1, 4), **GRAPH-014** (5), **BUG-018** (12). Not reproducible: finding 7 (see **BUG-015**). Each confirmed finding has a unit test that fails on `7fbd29e`.
 
 **Follow-up (2026-12-04, live verification of audit 38.1):** with PostgreSQL and Neo4j running, the **SEC-017** follow-up, **GRAPH-014** and **BUG-018** are FIXED (Postgres race, two concurrent graph publications against Neo4j, fingerprint change). Review changed two fixes: ownership is now recorded on `documents.owner_tenant_id` (the chunk-derived check left empty documents claimable), and a missing pipeline fingerprint now forces a rebuild instead of being adopted. `scripts/migrate_legacy_uploads.py` added for **SEC-024**. New: **SEC-027**, open. The 49 Ollama-dependent integration tests, run one file per process: 75 passed, 2 xfailed (AGT-004), 0 failed.
+
+**Follow-up (2026-12-04, independent audit 38.4 of `c9ec535`):** 10 findings checked against the code. Fixed: **SEC-028** (AUDIT-01), **GRAPH-015** (AUDIT-02, AUDIT-07), **BUG-019** (AUDIT-04), **SEC-029** (AUDIT-09), with follow-ups on **DIST-007** (AUDIT-05), **SEC-025** (AUDIT-06) and **SEC-024** (AUDIT-08). **AGT-008** (AUDIT-10) fixed with a per-request write authorization. AUDIT-03 is not a defect (section 11).

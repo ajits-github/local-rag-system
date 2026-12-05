@@ -24,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field
 CaseStatus = Literal["open", "in_progress", "resolved", "closed"]
 CasePriority = Literal["low", "medium", "high", "urgent"]
 CaseActionOutcomeType = Literal[
-    "executed", "already_in_status", "invalid_transition", "approval_required"
+    "executed", "already_in_status", "invalid_transition", "approval_required", "action_proposed"
 ]
 
 MAX_CASE_APPROVALS = 10
@@ -84,9 +84,11 @@ class CaseActionOutcome(BaseModel):
 
     `outcome` is always one of a fixed set: `"executed"` (the mutation
     happened), `"already_in_status"` (no-op, deterministic), `"invalid_
-    transition"` (rejected, no mutation), or `"approval_required"`
-    (rejected pending approval, no mutation). `previous_status` is the
-    case's status before this request was evaluated.
+    transition"` (rejected, no mutation), `"approval_required"`
+    (rejected pending approval, no mutation), or `"action_proposed"` (the
+    agent's request did not authorize this exact change, no mutation).
+    `previous_status` is the case's status before this request was
+    evaluated.
     """
 
     outcome: CaseActionOutcomeType

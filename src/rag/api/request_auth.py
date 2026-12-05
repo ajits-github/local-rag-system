@@ -286,7 +286,9 @@ def enforce_history_limits(
 
 
 def enforce_case_approval_limits(
-    case_approvals: list[CaseApproval] | None, config: AppConfig
+    case_approvals: list[CaseApproval] | None,
+    config: AppConfig,
+    field: str = "case_approvals",
 ) -> None:
     """Reject a request carrying more `case_approvals` than the configured maximum.
 
@@ -303,20 +305,21 @@ def enforce_case_approval_limits(
     config : AppConfig
         Application configuration; reads
         `mcp.business_actions.max_case_approvals_per_request`.
+    field : str
+        The request field being checked, named in the error and audit event.
+        The same limit bounds `authorized_case_actions`.
 
     Raises
     ------
     HTTPException
-        422, when `case_approvals` exceeds the configured maximum.
+        422, when the list exceeds the configured maximum.
     """
     if not case_approvals:
         return
     limit = config.mcp.business_actions.max_case_approvals_per_request
     if len(case_approvals) > limit:
-        log_audit_event("oversized_request_rejected", field="case_approvals", limit=limit)
-        raise HTTPException(
-            status_code=422, detail=f"case_approvals exceeds maximum of {limit} entries"
-        )
+        log_audit_event("oversized_request_rejected", field=field, limit=limit)
+        raise HTTPException(status_code=422, detail=f"{field} exceeds maximum of {limit} entries")
 
 
 def resolve_case_approvals(
@@ -365,3 +368,36 @@ def resolve_case_approvals(
         )
         return []
     return case_approvals
+
+
+def resolve_authorized_case_actions(
+    identity: VerifiedIdentity | None,
+    authorized_case_actions: list[CaseApproval] | None,
+) -> list[CaseApproval]:
+    """Return the case changes the request authorizes, only for a verified caller.
+
+    Any verified caller may authorize changes for themselves; whether the
+    change is allowed is still decided by the business backend (case
+    access, valid transition, and approval for a sensitive one). Without
+    a verified identity the field is dropped and audit-logged.
+
+    Parameters
+    ----------
+    identity : VerifiedIdentity | None
+        The verified caller identity, or `None`.
+    authorized_case_actions : list[CaseApproval] | None
+        The request's `authorized_case_actions` field, if supplied.
+
+    Returns
+    -------
+    list[CaseApproval]
+        The supplied list for a verified caller, otherwise an empty list.
+    """
+    if not authorized_case_actions:
+        return []
+    if identity is None:
+        log_audit_event(
+            "authorization_denied", action="case_action_authorization", reason="unauthenticated"
+        )
+        return []
+    return authorized_case_actions

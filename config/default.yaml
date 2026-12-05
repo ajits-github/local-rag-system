@@ -112,10 +112,9 @@ ingestion:
   scheduled_scan:
     enabled: false # python -m rag.ingestion.scheduler refuses to run when false; see docs/topics/ingestion.md
     interval_seconds: 3600
-    state_dir: data/ingestion_state # per-source manifest + lock files
+    state_dir: data/ingestion_state # per-source manifests
     settle_seconds: 30 # files modified more recently are deferred, never deleted
     max_delete_fraction: 0.5 # refuse a round that would delete more than this share of known documents
-    lock_stale_seconds: 21600
     sources: [] # e.g. [{path: data/knowledge_base, dataset_id: techfusion, tenant_id: null}]
 
 vision:

@@ -38,6 +38,7 @@ from rag.api.request_auth import (
     enforce_dataset_scope,
     enforce_dos_limits,
     enforce_history_limits,
+    resolve_authorized_case_actions,
     resolve_case_approvals,
 )
 from rag.api.routers.query import SourceItem
@@ -65,7 +66,11 @@ class AgentQueryRequest(BaseModel):
     `case_approvals` is honored only when the verified caller holds an
     `mcp.business_actions.approval_roles` role (see
     `rag.api.request_auth.resolve_case_approvals`); it is silently
-    dropped, not trusted, otherwise. `conversation_history` follows
+    dropped, not trusted, otherwise. `authorized_case_actions` names the
+    exact `(case_id, new_status)` changes the caller authorizes the agent
+    to make; an agent write outside it (and outside `case_approvals`) is
+    refused with `outcome="action_proposed"`. It is dropped for an
+    unauthenticated caller. `conversation_history` follows
     `QueryRequest`'s same caller-asserted, no-server-side-session-store
     convention (see that model's docstring and
     `rag.context.history`'s module docstring); consumed only by the
@@ -81,6 +86,9 @@ class AgentQueryRequest(BaseModel):
     require_trust_level: str | None = None
     version_scope: Literal["current", "history"] = "current"
     case_approvals: list[CaseApproval] | None = Field(default=None, max_length=MAX_CASE_APPROVALS)
+    authorized_case_actions: list[CaseApproval] | None = Field(
+        default=None, max_length=MAX_CASE_APPROVALS
+    )
     conversation_history: list[ConversationTurn] | None = None
 
 
@@ -193,6 +201,9 @@ def agent_query(
     enforce_dos_limits(body.query, None, body.filters, config)
     filters = enforce_dataset_scope(body.filters, config)
     enforce_case_approval_limits(body.case_approvals, config)
+    enforce_case_approval_limits(
+        body.authorized_case_actions, config, field="authorized_case_actions"
+    )
     enforce_history_limits(body.conversation_history, config)
     auth = build_authorization_context(
         identity,
@@ -208,6 +219,9 @@ def agent_query(
         authorization_context=auth,
         filters=filters,
         case_approvals=case_approvals,
+        authorized_case_actions=resolve_authorized_case_actions(
+            identity, body.authorized_case_actions
+        ),
         conversation_history=body.conversation_history or [],
     )
     result = run_agent(

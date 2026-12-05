@@ -82,6 +82,7 @@ def build_vectorstore(config: AppConfig) -> VectorStore:
             maxconn=config.vectorstore.maxconn,
             connect_timeout_seconds=config.vectorstore.connect_timeout_seconds,
             statement_timeout_ms=config.vectorstore.statement_timeout_ms,
+            coordination_maxconn=config.vectorstore.coordination_maxconn,
             cross_tenant_support_roles=config.security.authorization.cross_tenant_support_roles,
         )
     raise ValueError(f"Unknown vectorstore provider: {config.vectorstore.provider}")

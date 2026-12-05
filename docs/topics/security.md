@@ -26,9 +26,13 @@ system: the [Agentic RAG](agentic-rag.md) tool-calling path and the
 [MCP](mcp.md) server/client surface both sit on top of the same
 `RetrievalPipeline`/`AuthorizationContext` enforcement described above,
 never a parallel reimplementation. MCP's one write action
-(`update_case_status`) adds a control specific to that surface: a
-sensitive mutation requires an explicit, role-gated approval the LLM is
-structurally unable to self-grant; see [MCP](mcp.md#stage-3-update_case_status-the-first-write-action)
+(`update_case_status`) adds two controls specific to that surface. An
+agent write applies only when the request's `authorized_case_actions`
+names that exact change, so a model steered by retrieved text can propose
+a change but not make it (`outcome="action_proposed"`). A sensitive
+mutation additionally requires an explicit, role-gated approval the LLM is
+structurally unable to self-grant. Both are checked by the business
+backend from the signed internal token, not by the model; see [MCP](mcp.md#stage-3-update_case_status-the-first-write-action)
 for that design.
 
 Full design writeups:
@@ -474,7 +478,10 @@ HTTP request
   the staged file. Only once `IngestionPipeline.ingest_file` fully
   succeeds are any extracted image assets promoted into `UPLOAD_DIR/
   assets/` (`_install_staged_assets`) and the staged file installed via
-  `os.replace`. Any failure (oversized, unsupported extension, parse
+  `os.replace`, and only while its checksum is still the document's stored
+  one (`_install_if_current`, under a per-document advisory lock), so of
+  two concurrent uploads the one whose revision lost never overwrites the
+  file. Any failure (oversized, unsupported extension, parse
   failure, governance rejection) removes the whole staging directory; an
   existing same-name accepted file (and `UPLOAD_DIR/assets/`) is never
   touched. `ingest_file` gained a `source_override: str | None` parameter

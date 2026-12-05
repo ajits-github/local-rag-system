@@ -53,6 +53,7 @@ from rag.api.request_auth import (
     enforce_dataset_scope,
     enforce_dos_limits,
     enforce_history_limits,
+    resolve_authorized_case_actions,
     resolve_case_approvals,
 )
 from rag.api.routers.agent_query import AgentQueryRequest, AgentQueryResponse, _tool_call_details
@@ -334,6 +335,9 @@ def _build_validated_agent_state(
     enforce_dos_limits(body.query, None, body.filters, config)
     filters = enforce_dataset_scope(body.filters, config)
     enforce_case_approval_limits(body.case_approvals, config)
+    enforce_case_approval_limits(
+        body.authorized_case_actions, config, field="authorized_case_actions"
+    )
     enforce_history_limits(body.conversation_history, config)
     auth = build_authorization_context(
         identity,
@@ -349,6 +353,9 @@ def _build_validated_agent_state(
         authorization_context=auth,
         filters=filters,
         case_approvals=case_approvals,
+        authorized_case_actions=resolve_authorized_case_actions(
+            identity, body.authorized_case_actions
+        ),
         conversation_history=body.conversation_history or [],
     )
 

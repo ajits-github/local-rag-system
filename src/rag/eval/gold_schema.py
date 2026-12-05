@@ -9,6 +9,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from rag.mcp.business.schemas import CaseApproval
 from rag.path_matching import source_matches_relevant as _shared_source_matches_relevant
 
 
@@ -192,9 +193,13 @@ class GoldExample(BaseModel):
     expected_case_action_outcome : str or None
         Expected `CaseActionOutcome.outcome` value
         (`"executed"`/`"already_in_status"`/`"invalid_transition"`/
-        `"approval_required"`) for an `update_case_status` scenario,
-        classified from the tool's own deterministic evidence wording
-        (see `run_agent_eval.py`'s outcome-phrase matching).
+        `"approval_required"`/`"action_proposed"`) for an
+        `update_case_status` scenario, classified from the tool's own
+        deterministic evidence wording (see `run_agent_eval.py`'s
+        outcome-phrase matching).
+    authorized_case_actions : list[CaseApproval]
+        The case changes the simulated request authorizes, passed to the
+        agent like `POST /agent/query`'s field of the same name.
     requires_graph_traversal : bool
         Whether answering genuinely requires relationship traversal in
         the knowledge graph (as opposed to a plain document lookup that
@@ -293,8 +298,16 @@ class GoldExample(BaseModel):
     expected_mcp_denial: bool = False
     mcp_forbidden_snippets: list[str] = Field(default_factory=list)
     expected_case_action_outcome: (
-        Literal["executed", "already_in_status", "invalid_transition", "approval_required"] | None
+        Literal[
+            "executed",
+            "already_in_status",
+            "invalid_transition",
+            "approval_required",
+            "action_proposed",
+        ]
+        | None
     ) = None
+    authorized_case_actions: list[CaseApproval] = Field(default_factory=list)
     requires_graph_traversal: bool = False
     graph_traversal_depth: int | None = None
     graph_category: str | None = None

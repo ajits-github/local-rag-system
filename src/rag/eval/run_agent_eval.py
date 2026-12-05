@@ -223,6 +223,8 @@ def _render_case_action_outcome(evidence_text: str) -> str | None:
     Returns `None` when no known phrasing is found (e.g. the tool was
     never called, or was denied outright with no evidence at all).
     """
+    if "proposed but not applied" in evidence_text:
+        return "action_proposed"
     if "requires approval before it can be applied" in evidence_text:
         return "approval_required"
     if "is not a valid transition" in evidence_text:
@@ -290,6 +292,7 @@ def _record_for_example(
         original_query=example.question,
         authorization_context=auth,
         filters={"dataset_id": dataset_id},
+        authorized_case_actions=list(example.authorized_case_actions),
     )
     result = run_agent(
         state,

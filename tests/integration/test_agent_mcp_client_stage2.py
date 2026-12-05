@@ -377,12 +377,16 @@ async def test_original_caller_credential_never_reaches_the_mcp_server(monkeypat
 
 @pytest.mark.asyncio
 async def test_agent_run_reports_approval_required_without_mutating_the_case(monkeypatch):
-    """Resolved -> closed on CASE-2001, with no approval attached: no mutation, no retry."""
+    """Resolved -> closed on CASE-2001, authorized but not approved: no mutation, no retry."""
     config = _secure_mcp_config(monkeypatch=monkeypatch, business_actions=True)
     mcp_app = build_mcp_asgi_app(config, _FakePipeline(), _FakeVectorStore(), _FakeEmbedder())
     llm = ScriptedUpdateCaseStatusLLM("CASE-2001", "closed")
     auth = AuthorizationContext(tenant_id="tenant_beta", roles=["tenant_beta_operator"])
-    state = AgentState(original_query="close case CASE-2001", authorization_context=auth)
+    state = AgentState(
+        original_query="close case CASE-2001",
+        authorization_context=auth,
+        authorized_case_actions=[CaseApproval(case_id="CASE-2001", new_status="closed")],
+    )
 
     async with mcp_app.router.lifespan_context(mcp_app):
         result = await asyncio.to_thread(
@@ -444,6 +448,67 @@ async def test_agent_run_executes_the_mutation_when_case_approvals_supplied(monk
     assert len(write_calls) == 1
     assert write_calls[0].success is True
     assert business_store._SYNTHETIC_CASES["CASE-2001"].status == "closed"
+
+
+@pytest.mark.asyncio
+async def test_model_proposed_write_during_a_read_only_request_is_not_applied(monkeypatch):
+    """The model calls update_case_status on a read-only request; the case is unchanged.
+
+    The caller has access to CASE-1001 and in_progress -> resolved is a valid,
+    non-sensitive transition, so only the missing request authorization stops it.
+    """
+    config = _secure_mcp_config(monkeypatch=monkeypatch, business_actions=True)
+    mcp_app = build_mcp_asgi_app(config, _FakePipeline(), _FakeVectorStore(), _FakeEmbedder())
+    llm = ScriptedUpdateCaseStatusLLM("CASE-1001", "resolved")
+    auth = AuthorizationContext(tenant_id="tenant_alpha", roles=["tenant_alpha_operator"])
+    state = AgentState(
+        original_query="What is the status of case CASE-1001?", authorization_context=auth
+    )
+
+    async with mcp_app.router.lifespan_context(mcp_app):
+        result = await asyncio.to_thread(
+            run_agent,
+            state,
+            pipeline=_FakePipeline(),
+            vectorstore=_FakeVectorStore(),
+            embedder=_FakeEmbedder(),
+            llm=llm,
+            config=config,
+            mcp_app=mcp_app,
+        )
+
+    assert business_store._SYNTHETIC_CASES["CASE-1001"].status == "in_progress"
+    assert any(
+        "proposed but not applied" in r.chunk.content for r in result.state.retrieved_evidence
+    )
+
+
+@pytest.mark.asyncio
+async def test_write_named_by_the_request_is_applied(monkeypatch):
+    """The same model decision executes once the request authorizes that exact change."""
+    config = _secure_mcp_config(monkeypatch=monkeypatch, business_actions=True)
+    mcp_app = build_mcp_asgi_app(config, _FakePipeline(), _FakeVectorStore(), _FakeEmbedder())
+    llm = ScriptedUpdateCaseStatusLLM("CASE-1001", "resolved")
+    auth = AuthorizationContext(tenant_id="tenant_alpha", roles=["tenant_alpha_operator"])
+    state = AgentState(
+        original_query="Resolve case CASE-1001",
+        authorization_context=auth,
+        authorized_case_actions=[CaseApproval(case_id="CASE-1001", new_status="resolved")],
+    )
+
+    async with mcp_app.router.lifespan_context(mcp_app):
+        await asyncio.to_thread(
+            run_agent,
+            state,
+            pipeline=_FakePipeline(),
+            vectorstore=_FakeVectorStore(),
+            embedder=_FakeEmbedder(),
+            llm=llm,
+            config=config,
+            mcp_app=mcp_app,
+        )
+
+    assert business_store._SYNTHETIC_CASES["CASE-1001"].status == "resolved"
 
 
 def test_remote_update_case_status_failure_does_not_crash_run_agent(monkeypatch):

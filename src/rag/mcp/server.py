@@ -54,7 +54,10 @@ from rag.api.request_auth import build_authorization_context
 from rag.config import AppConfig
 from rag.embedders.base import Embedder
 from rag.mcp.business import store as business_store
-from rag.mcp.business.approvals import resolve_case_action_approvals
+from rag.mcp.business.approvals import (
+    resolve_authorized_case_actions,
+    resolve_case_action_approvals,
+)
 from rag.mcp.business.schemas import (
     CaseActionOutcome,
     CaseApproval,
@@ -231,6 +234,10 @@ def build_mcp_server(
         enforce for identity.
         """
         return resolve_case_action_approvals(ctx.headers, config)
+
+    async def _resolve_authorized_case_actions(ctx: Context) -> list[CaseApproval] | None:
+        """Resolve the case changes an agent request explicitly authorized, from the transport."""
+        return resolve_authorized_case_actions(ctx.headers, config)
 
     def _dispatch(
         tool_name: _ToolName,
@@ -588,7 +595,9 @@ def build_mcp_server(
                 "transition is valid, and whether it needs prior approval, is "
                 "decided entirely server-side. A sensitive transition without "
                 "prior approval returns outcome='approval_required' and makes "
-                "no change."
+                "no change. A change requested through the agent that the "
+                "user's request did not authorize returns "
+                "outcome='action_proposed' and makes no change."
             ),
         )
         async def update_case_status(
@@ -597,6 +606,9 @@ def build_mcp_server(
             identity: Annotated[VerifiedIdentity | None, Resolve(_resolve_identity_only)] = None,
             approved_transitions: Annotated[
                 list[CaseApproval] | None, Resolve(_resolve_case_approvals)
+            ] = None,
+            authorized_actions: Annotated[
+                list[CaseApproval] | None, Resolve(_resolve_authorized_case_actions)
             ] = None,
         ) -> CaseActionOutcome | None:
             cross_tenant_support_roles = config.security.authorization.cross_tenant_support_roles
@@ -608,6 +620,7 @@ def build_mcp_server(
                     identity,
                     cross_tenant_support_roles,
                     approved_transitions or [],
+                    authorized_actions,
                 ),
             )
 

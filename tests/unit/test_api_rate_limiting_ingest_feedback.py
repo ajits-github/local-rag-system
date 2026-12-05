@@ -24,6 +24,8 @@ affected.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from fastapi.testclient import TestClient
@@ -37,12 +39,28 @@ from rag.api.deps import (
 from rag.api.main import app
 
 
+class _GrantingInstallStore:
+    """Vector store double whose install lock reports this upload's checksum as stored."""
+
+    @contextmanager
+    def document_install_lock(self, document_id: str) -> Iterator[str]:
+        """Yield the checksum every fake ingest returns, so the install proceeds."""
+        yield "checksum-1"
+
+
 class _FakeIngestionPipeline:
     """IngestionPipeline double that answers instantly, no real Postgres/embedding model."""
 
+    vectorstore = _GrantingInstallStore()
+
     def ingest_file(self, path, dataset_id, caller=None, source_override=None) -> dict[str, Any]:
         """Record nothing meaningful; just answer successfully."""
-        return {"document_id": "doc-1", "chunks_written": 1, "changed": True}
+        return {
+            "document_id": "doc-1",
+            "chunks_written": 1,
+            "changed": True,
+            "checksum": "checksum-1",
+        }
 
 
 class _FakeFeedbackStore:

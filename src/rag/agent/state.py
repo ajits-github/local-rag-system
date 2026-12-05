@@ -122,6 +122,11 @@ class AgentState(BaseModel):
         router from a role-gated request field and never derived from
         anything LLM-produced. Empty unless the caller's verified
         identity holds an `mcp.business_actions.approval_roles` role.
+    authorized_case_actions : list[CaseApproval]
+        The exact `(case_id, new_status)` changes the end user's request
+        authorized, set once by the API router and never derived from
+        anything LLM-produced. The MCP server refuses an agent write
+        outside this list and `case_approvals`.
     conversation_history : list[ConversationTurn]
         Caller-supplied prior conversation turns, set once by the API
         router from the request body and never mutated by any node.
@@ -197,6 +202,7 @@ class AgentState(BaseModel):
     authorization_context: AuthorizationContext | None = None
     filters: dict[str, Any] | None = None
     case_approvals: list[CaseApproval] = Field(default_factory=list)
+    authorized_case_actions: list[CaseApproval] = Field(default_factory=list)
     conversation_history: list[ConversationTurn] = Field(default_factory=list)
     query_type: Literal["simple", "complex"] | None = None
     subquestions: list[str] = Field(default_factory=list)

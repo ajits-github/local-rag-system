@@ -138,6 +138,11 @@ sound, not building out a full case-management surface.
   adding a second one. Because each approval names an exact
   `(case_id, new_status)` pair, one approval can never authorize a
   different case or a different transition.
+- **The model can propose a change but not authorize one.** An agent write
+  applies only when the request's `authorized_case_actions` (or an
+  approver's `case_approvals`) names that exact `(case_id, new_status)`
+  pair; otherwise the backend returns `outcome="action_proposed"` and
+  changes nothing. The detailed Stage 3 section below covers it.
 - **A verifiable token alone was not enough to grant an approval: a
   real bypass found by post-implementation review, not the original
   design or test suite.** The approval resolver originally checked only
@@ -526,13 +531,41 @@ sensitive transition) rather than a general write-action framework.
   `KNOWN_ISSUES.md` for the full diagnosis; `tests/unit/
   test_mcp_business_approvals.py` is the dedicated adversarial test file
   this gap's absence of coverage motivated.
+- **Request authorization binds an agent write to the user's request.**
+  Case access and a valid transition say what the caller *may* change, not
+  what they *asked* to change. A `POST /agent/query` (or `/stream`) caller
+  lists the exact changes they want in `authorized_case_actions`
+  (`(case_id, new_status)` pairs, same shape and bounds as
+  `case_approvals`). Any verified caller may set it for themselves; it is
+  dropped for an unauthenticated caller
+  (`rag.api.request_auth.resolve_authorized_case_actions`). The router
+  stores it on `AgentState.authorized_case_actions`, and `mint_internal_token`
+  carries it as an `authorized_case_actions` claim.
+  `rag.mcp.business.approvals.resolve_authorized_case_actions` reads it on
+  the server, and only from an internal service token: for any other
+  token it returns `None`, meaning the caller is invoking the tool
+  directly rather than through the agent. For an agent call,
+  `update_case_status` refuses a change named by neither
+  `authorized_case_actions` nor `case_approvals` with
+  `outcome="action_proposed"`, logged as
+  `case_action_not_authorized_by_request`. The check runs after the
+  case-access check (so it never confirms a hidden case) and after the
+  no-op outcomes (`already_in_status`, `invalid_transition`), and before
+  the approval check, so authorizing a sensitive transition still needs an
+  approval. An approver's `case_approvals` entry counts as authorization
+  for that same pair.
+- **Direct MCP callers are not covered by request authorization.** A
+  client calling the mounted MCP server with its own token is invoking
+  the tool itself; consent there is the MCP host's job (for example its
+  tool-call confirmation). The server still enforces identity, case
+  access, the transition table and approvals.
 - **A write-action attempt is always the last tool call of a run.**
   `rag/agent/graph.py`'s bounded tool-call loop checks `decision.
   tool_name in WRITE_ACTION_TOOL_NAMES` (a `frozenset[str]` in
   `tool_schemas.py`, currently `{"update_case_status"}`) immediately
   after `tool_execute` and, if true, breaks out of the loop regardless of
-  outcome (executed, approval_required, invalid_transition,
-  already_in_status, or a dispatch failure), proceeding straight to
+  outcome (executed, approval_required, action_proposed,
+  invalid_transition, already_in_status, or a dispatch failure), proceeding straight to
   synthesis rather than looping back through `evaluate_evidence` to retry
   the same mutation. This was an explicit approval condition (`approval_
   required` must be a terminal outcome for that action attempt, never
