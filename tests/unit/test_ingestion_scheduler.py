@@ -6,6 +6,8 @@ import hashlib
 import os
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -30,6 +32,21 @@ class FakePipeline:
         self._fail_on = fail_on
         self.vectorstore = self
         self.on_ingest = None
+        self.leases: set[str] = set()
+        self.lease_requests: list[str] = []
+
+    @contextmanager
+    def exclusive_lease(self, name: str) -> Iterator[bool]:
+        """Grant `name` unless it is already held, like a database advisory lock."""
+        self.lease_requests.append(name)
+        if name in self.leases:
+            yield False
+            return
+        self.leases.add(name)
+        try:
+            yield True
+        finally:
+            self.leases.discard(name)
 
     def get_document_checksums(self, dataset_id: str) -> dict[str, str]:
         """Return a copy of the in-memory checksum table."""
@@ -253,31 +270,35 @@ def test_hidden_temporary_and_unsupported_files_are_ignored(root, tmp_path):
     assert report.ignored == 2
 
 
-def test_held_lock_skips_the_round(root, tmp_path):
-    """A fresh lock file from another process means this round does nothing."""
+def test_held_lease_skips_the_round(root, tmp_path):
+    """A lease held by another process means this round does nothing."""
     pipeline = FakePipeline()
     source = ScanSourceConfig(path=str(root), dataset_id="ds")
-    state = tmp_path / "state"
-    state.mkdir()
-    lock = state / f"{scheduler._source_key(source)}.lock"
-    lock.write_text("{}", encoding="utf-8")
+    pipeline.leases.add(f"ingestion-scan:{scheduler._source_key(source)}")
     report = _scan(pipeline, root, tmp_path, source=source)
     assert report.status == "locked" and pipeline.ingest_calls == []
-    assert lock.exists()
 
 
-def test_stale_lock_is_taken_over(root, tmp_path):
-    """A lock older than `lock_stale_seconds` is assumed dead and replaced."""
+def test_lease_is_released_after_the_round(root, tmp_path):
+    """The next round can take the lease again."""
     pipeline = FakePipeline()
-    source = ScanSourceConfig(path=str(root), dataset_id="ds")
-    state = tmp_path / "state"
-    state.mkdir()
-    lock = state / f"{scheduler._source_key(source)}.lock"
-    lock.write_text("{}", encoding="utf-8")
-    old = time.time() - 7200
-    os.utime(lock, (old, old))
-    report = _scan(pipeline, root, tmp_path, source=source, lock_stale_seconds=60)
-    assert report.status == "completed" and not lock.exists()
+    assert _scan(pipeline, root, tmp_path).status == "completed"
+    assert pipeline.leases == set()
+    assert _scan(pipeline, root, tmp_path).status == "completed"
+
+
+def test_unavailable_lease_reports_error_without_scanning(root, tmp_path):
+    """A database that cannot grant the lease ends the round as `error`, not a crash."""
+    pipeline = FakePipeline()
+
+    @contextmanager
+    def unreachable(name):
+        raise ConnectionError("db down")
+        yield  # pragma: no cover
+
+    pipeline.exclusive_lease = unreachable
+    report = _scan(pipeline, root, tmp_path)
+    assert report.status == "error" and pipeline.ingest_calls == []
 
 
 def test_concurrent_triggers_run_the_scan_once(root, tmp_path):
@@ -375,68 +396,7 @@ def test_database_failure_reports_error_and_releases_the_lock(root, tmp_path):
     pipeline.get_document_checksums = boom
     report = _scan(pipeline, root, tmp_path)
     assert report.status == "error" and pipeline.delete_calls == []
-    assert list((tmp_path / "state").glob("*.lock")) == []
-
-
-def test_finished_scan_never_deletes_a_lock_another_scanner_took_over(root, tmp_path):
-    """A stalled owner A, a takeover by B, then A finishing must leave B's lock in place.
-
-    Otherwise a third scanner C could start while B is still running.
-    """
-    pipeline = FakePipeline()
-    source = ScanSourceConfig(path=str(root), dataset_id="ds")
-    lock = tmp_path / "state" / f"{scheduler._source_key(source)}.lock"
-    tokens: dict[str, object] = {}
-
-    def stall_then_lose_the_lock():
-        if "b" in tokens:
-            return
-        old = time.time() - 7200
-        os.utime(lock, (old, old))
-        tokens["b"] = scheduler._acquire_lock_file(lock, 60)
-
-    pipeline.on_ingest = stall_then_lose_the_lock
-    report_a = _scan(pipeline, root, tmp_path, source=source, lock_stale_seconds=60)
-
-    assert report_a.status == "completed"
-    assert tokens["b"]
-    assert lock.exists()
-    assert not scheduler._acquire_lock_file(lock, 60)
-    scheduler._release_lock_file(lock, tokens["b"])
-    assert not lock.exists()
-
-
-def test_release_with_a_foreign_token_keeps_the_lock(tmp_path):
-    """Only the token that created a lock can remove it."""
-    lock = tmp_path / "scan.lock"
-    owner = scheduler._acquire_lock_file(lock, 60)
-
-    scheduler._release_lock_file(lock, "someone-else")
-
-    assert owner and lock.exists()
-
-
-def test_stale_lock_replaced_after_inspection_is_put_back(tmp_path, monkeypatch):
-    """A contender that inspected a stale lock never removes a fresh one created meanwhile."""
-    lock = tmp_path / "scan.lock"
-    lock.write_text('{"token": "dead"}', encoding="utf-8")
-    old = time.time() - 7200
-    os.utime(lock, (old, old))
-    real_lock_token = scheduler._lock_token
-    swapped = []
-
-    def token_then_new_owner(path):
-        token = real_lock_token(path)
-        if not swapped:
-            swapped.append(True)
-            lock.write_text('{"token": "fresh-owner"}', encoding="utf-8")
-        return token
-
-    monkeypatch.setattr(scheduler, "_lock_token", token_then_new_owner)
-
-    assert scheduler._acquire_lock_file(lock, 60) is None
-    monkeypatch.setattr(scheduler, "_lock_token", real_lock_token)
-    assert scheduler._lock_token(lock) == "fresh-owner"
+    assert pipeline.leases == set()
 
 
 def test_document_built_with_another_pipeline_fingerprint_is_reingested(root, tmp_path):

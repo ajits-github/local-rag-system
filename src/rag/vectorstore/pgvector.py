@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -434,6 +435,7 @@ class PgVectorStore(VectorStore):
         cross_tenant_support_roles: list[str] | None = None,
         connect_timeout_seconds: int = 5,
         statement_timeout_ms: int = 30_000,
+        coordination_maxconn: int = 4,
     ) -> None:
         """Open a threaded connection pool against `dsn`.
 
@@ -463,10 +465,17 @@ class PgVectorStore(VectorStore):
             via `options='-c statement_timeout=<ms>'` on every new
             connection, by default 30000. Bounds how long any single query
             can hold a pooled connection open.
+        coordination_maxconn : int, optional
+            Size of the separate pool that holds graph projection locks, by
+            default 4. Also the most graph projections that run at once;
+            further ones wait for a slot. Keeps long-held locks from
+            draining the main pool.
         """
         self._documents_table = documents_table
         self._chunks_table = chunks_table
         self._distance_op = _DISTANCE_OPERATORS[distance_metric]
+        self._dsn = dsn
+        self._connect_timeout_seconds = connect_timeout_seconds
         self._pool = ThreadedConnectionPool(
             minconn,
             maxconn,
@@ -474,6 +483,15 @@ class PgVectorStore(VectorStore):
             connect_timeout=connect_timeout_seconds,
             options=f"-c statement_timeout={statement_timeout_ms}",
         )
+        # Lock waits on this pool may outlast statement_timeout, so it is disabled.
+        self._coordination_pool = ThreadedConnectionPool(
+            0,
+            coordination_maxconn,
+            dsn,
+            connect_timeout=connect_timeout_seconds,
+            options="-c statement_timeout=0",
+        )
+        self._coordination_slots = threading.BoundedSemaphore(coordination_maxconn)
         self._cross_tenant_support_roles = (
             cross_tenant_support_roles
             if cross_tenant_support_roles is not None
@@ -901,40 +919,101 @@ class PgVectorStore(VectorStore):
             row = cur.fetchone()
         return row[0] if row else None
 
-    def set_graph_checksum(self, document_id: str, checksum: str) -> None:
+    def set_graph_checksum(
+        self,
+        document_id: str,
+        checksum: str,
+        *,
+        pipeline_fingerprint: str | None = None,
+        graph_revision: str | None = None,
+    ) -> None:
         """See `VectorStore.set_graph_checksum`."""
+        sql = (
+            f"UPDATE {self._documents_table} SET graph_checksum = %s "
+            "WHERE document_id = %s AND checksum = %s"
+        )
+        params: list[Any] = [graph_revision or checksum, document_id, checksum]
+        if pipeline_fingerprint is not None:
+            sql += " AND pipeline_fingerprint = %s"
+            params.append(pipeline_fingerprint)
         with self._connection() as conn:
             with conn, conn.cursor() as cur:
-                cur.execute(
-                    f"UPDATE {self._documents_table} SET graph_checksum = %s "
-                    "WHERE document_id = %s AND checksum = %s",
-                    (checksum, document_id, checksum),
-                )
+                cur.execute(sql, params)
+
+    def get_document_revision(self, document_id: str) -> tuple[str, str | None] | None:
+        """See `VectorStore.get_document_revision`."""
+        with self._connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"SELECT checksum, pipeline_fingerprint FROM {self._documents_table} "
+                "WHERE document_id = %s",
+                (document_id,),
+            )
+            row = cur.fetchone()
+        return (row[0], row[1]) if row else None
 
     @contextmanager
     def graph_projection_lock(self, document_id: str) -> Iterator[None]:
         """See `VectorStore.graph_projection_lock`.
 
-        A session-level Postgres advisory lock on a dedicated pooled
-        connection. If unlocking fails, the connection is closed instead of
-        returned, which also releases the lock.
+        A session-level Postgres advisory lock on a connection from the
+        coordination pool, so a long projection never holds a main-pool
+        connection. Waits for a free slot rather than failing when every
+        slot is in use. If unlocking fails, the connection is closed
+        instead of returned, which also releases the lock.
         """
         key = f"graph-projection:{document_id}"
-        conn = self._pool.getconn()
-        healthy = False
-        try:
-            with conn.cursor() as cur:
-                cur.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (key,))
-            conn.commit()
+        with self._coordination_slots:
+            conn = self._coordination_pool.getconn()
+            healthy = False
             try:
-                yield
-            finally:
                 with conn.cursor() as cur:
-                    cur.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (key,))
+                    cur.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (key,))
                 conn.commit()
-                healthy = True
+                try:
+                    yield
+                finally:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (key,))
+                    conn.commit()
+                    healthy = True
+            finally:
+                self._coordination_pool.putconn(conn, close=not healthy)
+
+    @contextmanager
+    def document_install_lock(self, document_id: str) -> Iterator[str | None]:
+        """See `VectorStore.document_install_lock`.
+
+        A transaction-level advisory lock, so it is released at commit or
+        when the connection drops.
+        """
+        key = f"document-install:{document_id}"
+        with self._connection() as conn:
+            with conn, conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
+                cur.execute(
+                    f"SELECT checksum FROM {self._documents_table} WHERE document_id = %s",
+                    (document_id,),
+                )
+                row = cur.fetchone()
+                yield row[0] if row else None
+
+    @contextmanager
+    def exclusive_lease(self, name: str) -> Iterator[bool]:
+        """See `VectorStore.exclusive_lease`.
+
+        A session-level advisory lock on its own connection, outside both
+        pools. Closing the connection releases it, so a crashed holder
+        never leaves a lease behind and no stale-lease takeover exists.
+        """
+        conn = psycopg2.connect(self._dsn, connect_timeout=self._connect_timeout_seconds)
+        try:
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_try_advisory_lock(hashtextextended(%s, 0))", (name,))
+                row = cur.fetchone()
+            yield bool(row and row[0])
         finally:
-            self._pool.putconn(conn, close=not healthy)
+            conn.close()
 
     def get_document_pipeline_fingerprints(self, dataset_id: str) -> dict[str, str | None]:
         """See `VectorStore.get_document_pipeline_fingerprints`."""

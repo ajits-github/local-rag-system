@@ -16,7 +16,6 @@ import os
 import sys
 import threading
 import time
-import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -42,7 +41,7 @@ ScanStatus = Literal["completed", "partial", "locked", "root_unavailable", "erro
 _MAX_REPORTED_ERRORS = 20
 
 # One in-process lock per source, so overlapping triggers in one process
-# never even reach the cross-process lock file.
+# never even reach the cross-process lease.
 _PROCESS_LOCKS: dict[str, threading.Lock] = {}
 _PROCESS_LOCKS_GUARD = threading.Lock()
 
@@ -112,90 +111,6 @@ def _file_sha256(path: Path) -> str:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
-
-
-def _lock_token(path: Path) -> str | None:
-    """Return the owner token recorded in a lock file, or `None` if unreadable."""
-    try:
-        token = json.loads(path.read_text(encoding="utf-8")).get("token")
-    except (OSError, ValueError, AttributeError):
-        return None
-    return token if isinstance(token, str) else None
-
-
-def _break_stale_lock(path: Path, stale_seconds: int) -> bool:
-    """Remove `path` if it is older than `stale_seconds`; return whether creation may be retried.
-
-    The lock is first renamed to a unique name, so only one contender can
-    remove it. If the renamed file is not the stale lock that was inspected
-    (a new owner created a lock in between), it is put back untouched.
-    """
-    try:
-        age = time.time() - path.stat().st_mtime
-    except FileNotFoundError:
-        return True
-    if age <= stale_seconds:
-        return False
-    observed = _lock_token(path)
-    moved = path.with_name(f"{path.name}.stale-{uuid.uuid4().hex}")
-    try:
-        os.replace(path, moved)
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    if _lock_token(moved) != observed:
-        try:
-            os.link(moved, path)
-        except OSError:
-            logger.warning("ingestion_scan_lock_restore_failed", extra={"lock": str(path)})
-        moved.unlink(missing_ok=True)
-        return False
-    logger.warning("ingestion_scan_stale_lock_removed", extra={"lock": str(path)})
-    moved.unlink(missing_ok=True)
-    return True
-
-
-def _acquire_lock_file(path: Path, stale_seconds: int) -> str | None:
-    """Create `path` exclusively and return its owner token, or `None` if it is held.
-
-    A lock older than `stale_seconds` is taken over once (see `_break_stale_lock`).
-    """
-    token = uuid.uuid4().hex
-    for attempt in range(2):
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            if attempt == 0 and _break_stale_lock(path, stale_seconds):
-                continue
-            return None
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(
-                {
-                    "pid": os.getpid(),
-                    "acquired_at": datetime.now(UTC).isoformat(),
-                    "token": token,
-                },
-                handle,
-            )
-        return token
-    return None
-
-
-def _release_lock_file(path: Path, token: str) -> None:
-    """Delete `path` only if it still carries `token`, so a taken-over lock is left alone."""
-    if _lock_token(path) != token:
-        logger.warning("ingestion_scan_lock_lost", extra={"lock": str(path)})
-        return
-    path.unlink(missing_ok=True)
-
-
-def _touch(path: Path) -> None:
-    """Refresh the lock file's mtime so a long scan is not mistaken for a dead one."""
-    try:
-        os.utime(path)
-    except OSError:
-        logger.warning("ingestion_scan_lock_heartbeat_failed", extra={"lock": str(path)})
 
 
 def _load_manifest(path: Path) -> dict[str, FileState]:
@@ -273,29 +188,31 @@ def scan_source(
         started_at=datetime.now(UTC).isoformat(),
     )
     key = _source_key(source)
-    state_dir = Path(scan_config.state_dir)
-    lock_path = state_dir / f"{key}.lock"
 
     with _PROCESS_LOCKS_GUARD:
         process_lock = _PROCESS_LOCKS.setdefault(key, threading.Lock())
     if not process_lock.acquire(blocking=False):
         return _finish(report.model_copy(update={"status": "locked"}), started)
     try:
-        state_dir.mkdir(parents=True, exist_ok=True)
-        lock_token = _acquire_lock_file(lock_path, scan_config.lock_stale_seconds)
-        if lock_token is None:
-            return _finish(report.model_copy(update={"status": "locked"}), started)
-        try:
-            report = _scan_locked(
-                pipeline, source, scan_config, supported_extensions, report, lock_path, clock
-            )
-        except Exception as exc:
-            logger.exception("ingestion_scan_failed", extra={"source_path": source.path})
-            report = report.model_copy(
-                update={"status": "error", "errors": [*report.errors, f"{type(exc).__name__}"]}
-            )
-        finally:
-            _release_lock_file(lock_path, lock_token)
+        Path(scan_config.state_dir).mkdir(parents=True, exist_ok=True)
+        with pipeline.vectorstore.exclusive_lease(f"ingestion-scan:{key}") as held:
+            if not held:
+                return _finish(report.model_copy(update={"status": "locked"}), started)
+            try:
+                report = _scan_locked(
+                    pipeline, source, scan_config, supported_extensions, report, clock
+                )
+            except Exception as exc:
+                logger.exception("ingestion_scan_failed", extra={"source_path": source.path})
+                report = report.model_copy(
+                    update={"status": "error", "errors": [*report.errors, f"{type(exc).__name__}"]}
+                )
+    except Exception as exc:
+        # The lease itself could not be taken, e.g. the database is unreachable.
+        logger.exception("ingestion_scan_failed", extra={"source_path": source.path})
+        report = report.model_copy(
+            update={"status": "error", "errors": [*report.errors, f"{type(exc).__name__}"]}
+        )
     finally:
         process_lock.release()
     return _finish(report, started)
@@ -327,10 +244,9 @@ def _scan_locked(
     scan_config: ScheduledScanConfig,
     supported_extensions: list[str],
     report: ScanReport,
-    lock_path: Path,
     clock: Any,
 ) -> ScanReport:
-    """Do `scan_source`'s work while holding both locks."""
+    """Do `scan_source`'s work while holding the in-process lock and the database lease."""
     root = Path(source.path)
     try:
         if not root.is_dir():
@@ -394,8 +310,6 @@ def _scan_locked(
             errors.append(f"{type(exc).__name__}: {persisted}")
             logger.warning("ingestion_scan_file_failed", extra={"source": persisted}, exc_info=True)
             continue
-        finally:
-            _touch(lock_path)
         counts[outcome] += 1
         if state is not None:
             files_state[persisted] = state

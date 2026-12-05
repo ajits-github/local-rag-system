@@ -17,6 +17,8 @@ or `resolve_ingest_tenant_id` itself (covered by `test_ingest_governance.py`).
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,15 @@ from rag.ingestion.governance import IngestGovernanceError
 _SECRET = "unit-test-only-not-a-real-secret-value"
 
 
+class _GrantingInstallStore:
+    """Vector store double whose install lock reports this upload's checksum as stored."""
+
+    @contextmanager
+    def document_install_lock(self, document_id: str) -> Iterator[str]:
+        """Yield the checksum every fake ingest returns, so the install proceeds."""
+        yield "checksum-1"
+
+
 class _FakeAtomicPipeline:
     """IngestionPipeline double that records each `ingest_file()` call's arguments.
 
@@ -41,6 +52,8 @@ class _FakeAtomicPipeline:
     content to a temp file *before* calling `ingest_file`, rather than
     ever handing it the final destination path directly.
     """
+
+    vectorstore = _GrantingInstallStore()
 
     def __init__(self, *, reject: bool = False) -> None:
         self.calls: list[dict[str, Any]] = []
@@ -62,7 +75,12 @@ class _FakeAtomicPipeline:
         )
         if self._reject:
             raise IngestGovernanceError("document tenant_id does not match caller's tenant")
-        return {"document_id": "doc-1", "chunks_written": 3, "changed": True}
+        return {
+            "document_id": "doc-1",
+            "chunks_written": 3,
+            "changed": True,
+            "checksum": "checksum-1",
+        }
 
 
 def _auth_config(**overrides):

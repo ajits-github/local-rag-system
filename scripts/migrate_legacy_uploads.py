@@ -25,6 +25,7 @@ import psycopg2
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from rag.config import AppConfig, load_config  # noqa: E402
+from rag.ingestion.asset_paths import resolve_contained_asset  # noqa: E402
 from rag.ingestion.upload_paths import dataset_upload_dir  # noqa: E402
 
 DEFAULT_UPLOAD_DIR = Path("data/uploads")
@@ -38,6 +39,32 @@ def _copy(src: Path, dest: Path) -> None:
     os.replace(tmp, dest)
 
 
+def _plan_assets(
+    anchors: list[str], old_dir: Path, new_dir: Path, file_outcome: str
+) -> tuple[list[tuple[str, Path, Path]], list[str]]:
+    """Split a document's asset anchors into `(anchor, src, dest)` copies and quarantined anchors.
+
+    Nothing is copied for a document whose own bytes failed verification,
+    since its shared assets may belong to another upload. An anchor that
+    does not stay inside both directories is quarantined, never copied.
+    """
+    verified = file_outcome in ("copied", "would_copy")
+    copies: list[tuple[str, Path, Path]] = []
+    quarantined: list[str] = []
+    for anchor in anchors:
+        src = resolve_contained_asset(old_dir, anchor)
+        dest = resolve_contained_asset(new_dir, anchor)
+        if src is None or dest is None:
+            quarantined.append(anchor)
+        elif not src.is_file() or dest.exists():
+            continue
+        elif verified:
+            copies.append((anchor, src, dest))
+        else:
+            quarantined.append(anchor)
+    return copies, quarantined
+
+
 def migrate(
     config: AppConfig, *, apply: bool, upload_dir: Path = DEFAULT_UPLOAD_DIR
 ) -> list[dict[str, Any]]:
@@ -48,6 +75,9 @@ def migrate(
     `copied`/`would_copy` (bytes match its checksum), `foreign_bytes` (the
     shared file now holds another upload's bytes, or vision folded image
     digests into the checksum; re-upload the original), or `missing`.
+    Assets are copied only for a verified document and only when the
+    reference stays inside both directories; any other existing asset is
+    listed under `assets_quarantined` for manual review and not copied.
 
     Parameters
     ----------
@@ -105,16 +135,16 @@ def migrate(
                 entry["file"] = "foreign_bytes"
             else:
                 entry["file"] = "copied" if apply else "would_copy"
-            entry["assets_unverified"] = [
-                a for a in anchors if (old.parent / a).is_file() and not (new.parent / a).exists()
-            ]
+            assets, quarantined = _plan_assets(anchors, old.parent, new.parent, entry["file"])
+            entry["assets_unverified"] = [anchor for anchor, _, _ in assets]
+            entry["assets_quarantined"] = quarantined
             entry["status"] = "migrated" if apply else "planned"
             if not apply:
                 continue
             if entry["file"] == "copied":
                 _copy(old, new)
-            for anchor in entry["assets_unverified"]:
-                _copy(old.parent / anchor, new.parent / anchor)
+            for _, src, dest in assets:
+                _copy(src, dest)
             with conn, conn.cursor() as cur:
                 cur.execute(
                     f"UPDATE {documents} SET source = %s WHERE document_id = %s",

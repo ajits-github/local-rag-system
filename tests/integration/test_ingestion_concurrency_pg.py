@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from rag.api.routers.ingest import _install_if_current
 from rag.factory import build_vectorstore
 from rag.ingestion.governance import IngestCallerContext, IngestGovernanceError
 from rag.ingestion.pipeline import IngestionPipeline
@@ -112,6 +113,19 @@ def test_graph_checksum_only_advances_for_the_current_revision(
 
     store.set_graph_checksum(document_id, current)
     assert store.get_graph_checksum(document_id) == current
+
+    # Same bytes, but a projection built under another processing configuration.
+    store.set_graph_checksum(
+        document_id, current, pipeline_fingerprint="stale-fp", graph_revision="stale"
+    )
+    assert store.get_graph_checksum(document_id) == current
+    store.set_graph_checksum(
+        document_id,
+        current,
+        pipeline_fingerprint=pipeline.pipeline_fingerprint,
+        graph_revision="fresh",
+    )
+    assert store.get_graph_checksum(document_id) == "fresh"
 
 
 def test_graph_projection_lock_excludes_a_second_holder(store_and_dataset):
@@ -503,13 +517,13 @@ def test_newer_revision_waits_for_an_in_flight_projection_then_wins(
     v1_inside, release_v1 = threading.Event(), threading.Event()
     project = pipeline._project_document
 
-    def recording_project(raw, document_id, ds, category, checksum, chunks):
+    def recording_project(raw, document_id, ds, category, checksum, chunks, fingerprint):
         label = "v1" if checksum == c1 else "v2"
         order.append(f"{label}-start")
         if label == "v1":
             v1_inside.set()
             release_v1.wait(30)
-        stats = project(raw, document_id, ds, category, checksum, chunks)
+        stats = project(raw, document_id, ds, category, checksum, chunks, fingerprint)
         order.append(f"{label}-end")
         return stats
 
@@ -535,7 +549,8 @@ def test_newer_revision_waits_for_an_in_flight_projection_then_wins(
 
         assert order == ["v1-start", "v1-end", "v2-start", "v2-end"]
         document_id = results["v2"]["document_id"]
-        assert _graph_state(store, client, dataset_id, document_id) == (c2, [c2])
+        expected = pipeline._graph_revision(c2, pipeline.pipeline_fingerprint)
+        assert _graph_state(store, client, dataset_id, document_id) == (expected, [c2])
     finally:
         release_v1.set()
         client.close()
@@ -557,9 +572,9 @@ def test_late_older_revision_skips_publication_after_newer_one(config, graph_dat
             release_v1.wait(30)
         return lock(document_id)
 
-    def recording_project(raw, document_id, ds, category, checksum, chunks):
+    def recording_project(raw, document_id, ds, category, checksum, chunks, fingerprint):
         projected.append("v1" if checksum == c1 else "v2")
-        return project(raw, document_id, ds, category, checksum, chunks)
+        return project(raw, document_id, ds, category, checksum, chunks, fingerprint)
 
     store.graph_projection_lock = stall_v1_before_lock
     pipeline._project_document = recording_project
@@ -577,7 +592,8 @@ def test_late_older_revision_skips_publication_after_newer_one(config, graph_dat
         first.join(60)
 
         assert projected == ["v2"]
-        assert _graph_state(store, client, dataset_id, result["document_id"]) == (c2, [c2])
+        expected = pipeline._graph_revision(c2, pipeline.pipeline_fingerprint)
+        assert _graph_state(store, client, dataset_id, result["document_id"]) == (expected, [c2])
     finally:
         release_v1.set()
         client.close()
@@ -642,3 +658,135 @@ def test_legacy_upload_migration_keeps_identity_and_never_copies_foreign_bytes(
     finally:
         for dataset_id in datasets.values():
             store.delete_dataset(dataset_id)
+
+
+# --- Audit 38.4: coordination, publication, and lease semantics ---------------
+
+
+def test_projection_lock_with_a_one_connection_main_pool(config, store_and_dataset, tmp_path):
+    """AUDIT-04: reads and the fenced graph write inside a projection lock get a connection."""
+    from rag.vectorstore.pgvector import PgVectorStore
+
+    _, dataset_id = store_and_dataset
+    tiny = PgVectorStore(
+        dsn=config.database_url(),
+        documents_table=config.vectorstore.documents_table,
+        chunks_table=config.vectorstore.chunks_table,
+        maxconn=1,
+        coordination_maxconn=1,
+    )
+    doc = tmp_path / "doc.md"
+    doc.write_text("One connection is enough.", encoding="utf-8")
+    pipeline = _pipeline(config, tiny)
+    document_id = pipeline.ingest_file(doc, dataset_id)["document_id"]
+    checksum, fingerprint = tiny.get_document_revision(document_id)
+
+    with tiny.graph_projection_lock(document_id):
+        assert tiny.get_document_governance_record(document_id) is not None
+        tiny.set_graph_checksum(
+            document_id, checksum, pipeline_fingerprint=fingerprint, graph_revision="done"
+        )
+
+    assert tiny.get_graph_checksum(document_id) == "done"
+
+
+def test_concurrent_projections_leave_retrieval_available(config, store_and_dataset, tmp_path):
+    """AUDIT-04: projections beyond the lock pool queue; the main pool keeps serving queries."""
+    store, dataset_id = store_and_dataset
+    release = threading.Event()
+    holding = threading.Barrier(config.vectorstore.coordination_maxconn + 1, timeout=20)
+
+    def hold(document_id: str) -> None:
+        with store.graph_projection_lock(document_id):
+            holding.wait()
+            release.wait(20)
+
+    holders = [
+        threading.Thread(target=hold, args=(str(uuid.uuid4()),))
+        for _ in range(config.vectorstore.coordination_maxconn)
+    ]
+    queued = threading.Thread(target=hold, args=(str(uuid.uuid4()),))
+    try:
+        for t in holders:
+            t.start()
+        holding.wait()
+        queued.start()
+        for _ in range(config.vectorstore.maxconn + 2):
+            assert store.health_check()
+            store.get_document_checksums(dataset_id)
+        assert queued.is_alive()
+    finally:
+        release.set()
+        holding.abort()
+        for t in [*holders, queued]:
+            t.join(20)
+
+
+def test_superseded_upload_install_keeps_file_and_database_in_agreement(
+    config, store_and_dataset, tmp_path
+):
+    """AUDIT-01: A commits, B commits and installs, then A installs; disk and DB both stay at B."""
+    import hashlib
+
+    store, dataset_id = store_and_dataset
+    pipeline = _pipeline(config, store)
+    dest = tmp_path / "uploads" / "report.md"
+    dest.parent.mkdir()
+    staged = {}
+    for label in ("a", "b"):
+        staging = tmp_path / f"staging-{label}"
+        staging.mkdir()
+        (staging / "report.md").write_text(f"Upload {label}.", encoding="utf-8")
+        staged[label] = staging
+
+    result_a = pipeline.ingest_file(
+        staged["a"] / "report.md", dataset_id, source_override=str(dest)
+    )
+    result_b = pipeline.ingest_file(
+        staged["b"] / "report.md", dataset_id, source_override=str(dest)
+    )
+    _install_if_current(pipeline, result_b, staged["b"], dest)
+    _install_if_current(pipeline, result_a, staged["a"], dest)
+
+    stored = store.get_document_checksums_by_id([result_b["document_id"]], dataset_id)
+    assert dest.read_text(encoding="utf-8") == "Upload b."
+    assert stored[result_b["document_id"]] == hashlib.sha256(dest.read_bytes()).hexdigest()
+
+
+def test_scan_lease_is_exclusive_and_released_when_its_holder_dies(store_and_dataset):
+    """AUDIT-05: a second scanner is refused; a crashed holder's lease frees itself."""
+    store, _ = store_and_dataset
+    name = f"ingestion-scan:pytest-{uuid.uuid4()}"
+    holding, release = threading.Event(), threading.Event()
+
+    def holder() -> None:
+        with store.exclusive_lease(name) as held:
+            assert held
+            holding.set()
+            release.wait(20)
+
+    thread = threading.Thread(target=holder)
+    thread.start()
+    try:
+        assert holding.wait(20)
+        with store.exclusive_lease(name) as second:
+            assert second is False
+        # Simulate the holding process dying: terminate its backend.
+        _execute(
+            store,
+            "SELECT pg_terminate_backend(pid) FROM pg_locks "
+            "WHERE locktype = 'advisory' AND objid = "
+            "(hashtextextended(%s, 0) & 4294967295)::oid AND granted",
+            (name,),
+        )
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            with store.exclusive_lease(name) as taken:
+                if taken:
+                    break
+            time.sleep(0.1)
+        else:
+            raise AssertionError("lease was not released after its holder died")
+    finally:
+        release.set()
+        thread.join(20)

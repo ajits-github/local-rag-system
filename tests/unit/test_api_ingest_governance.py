@@ -12,6 +12,8 @@ real Postgres/Ollama). Focused on `_build_ingest_caller_context` and the
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import jwt
@@ -26,8 +28,19 @@ from rag.ingestion.governance import IngestCallerContext, IngestGovernanceError
 _SECRET = "unit-test-only-not-a-real-secret-value"
 
 
+class _GrantingInstallStore:
+    """Vector store double whose install lock reports this upload's checksum as stored."""
+
+    @contextmanager
+    def document_install_lock(self, document_id: str) -> Iterator[str]:
+        """Yield the checksum every fake ingest returns, so the install proceeds."""
+        yield "checksum-1"
+
+
 class _RecordingIngestionPipeline:
     """IngestionPipeline double recording every `ingest_file()` call's `caller` argument."""
+
+    vectorstore = _GrantingInstallStore()
 
     def __init__(self, *, reject: bool = False) -> None:
         self.calls: list[dict[str, Any]] = []
@@ -51,7 +64,12 @@ class _RecordingIngestionPipeline:
         )
         if self._reject:
             raise IngestGovernanceError("document tenant_id does not match caller's tenant")
-        return {"document_id": "doc-1", "chunks_written": 1, "changed": True}
+        return {
+            "document_id": "doc-1",
+            "chunks_written": 1,
+            "changed": True,
+            "checksum": "checksum-1",
+        }
 
 
 def _auth_config(**overrides):

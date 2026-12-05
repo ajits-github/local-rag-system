@@ -44,6 +44,9 @@ class _VectorStore:
         key = next(k for k, v in self._documents.items() if v[0] == document_id)
         self._documents[key] = (document_id, checksum)
 
+    def get_document_governance_record(self, document_id):
+        return None
+
     def get_cached_image_description(self, image_checksum, provider, model_name, prompt_version):
         return None
 

@@ -70,6 +70,9 @@ class VectorStoreConfig(BaseModel):
         milliseconds: how long the server lets a single query run before
         cancelling it, so a pathological/runaway query can't hold a pooled
         connection (and a request) open forever.
+    coordination_maxconn : int
+        Size of `PgVectorStore`'s separate pool for graph projection locks,
+        and the most graph projections that run at once.
     """
 
     provider: Literal["pgvector"] = "pgvector"
@@ -81,6 +84,7 @@ class VectorStoreConfig(BaseModel):
     maxconn: int = 10
     connect_timeout_seconds: int = 5
     statement_timeout_ms: int = 30_000
+    coordination_maxconn: int = 4
 
 
 class StructuredMarkdownConfig(BaseModel):
@@ -429,15 +433,13 @@ class ScheduledScanConfig(BaseModel):
     interval_seconds : int
         Pause between scan rounds in loop mode.
     state_dir : str
-        Directory for per-source manifests and lock files.
+        Directory for per-source manifests.
     settle_seconds : int
         Files modified more recently than this are deferred to the next
         round (they may still be being written) and are never deleted.
     max_delete_fraction : float
         Deletion reconciliation is refused when it would remove more than
         this fraction of a source's known documents in one round.
-    lock_stale_seconds : int
-        A lock file older than this is treated as left by a dead process.
     sources : list[ScanSourceConfig]
         Directories to scan.
     """
@@ -447,7 +449,6 @@ class ScheduledScanConfig(BaseModel):
     state_dir: str = "data/ingestion_state"
     settle_seconds: int = 30
     max_delete_fraction: float = 0.5
-    lock_stale_seconds: int = 6 * 3600
     sources: list[ScanSourceConfig] = Field(default_factory=list)
 
 

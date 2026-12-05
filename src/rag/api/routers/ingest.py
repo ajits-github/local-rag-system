@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import uuid
@@ -20,6 +21,7 @@ from rag.ingestion.governance import IngestCallerContext, IngestGovernanceError
 from rag.ingestion.pipeline import IngestionPipeline
 from rag.ingestion.upload_paths import dataset_upload_dir
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 _limiter = get_rate_limiter()
 
@@ -31,7 +33,7 @@ _limiter = get_rate_limiter()
 # needs re-indexing. The upload itself is never streamed directly to this
 # final path; see `_ingest_upload_atomically`, which stages it (under its own
 # original filename, just a randomized parent directory) and installs it here
-# only once ingestion succeeds.
+# only once ingestion succeeds and its revision is still the stored one.
 UPLOAD_DIR = Path("data/uploads")
 
 
@@ -215,10 +217,11 @@ async def _ingest_upload_atomically(
 
     Size-bounding, loader parsing, governance resolution, and the
     ingestion DB write all run against the staged file. Only once
-    ingestion succeeds are any extracted image assets promoted into
-    `dest.parent/assets/` and the staged file installed as `dest`
-    (`os.replace`). Any failure removes the whole staging directory,
-    leaving an existing `dest`/`dest.parent/assets/` untouched.
+    ingestion succeeds, and only if its checksum is still the stored one
+    (see `_install_if_current`), are any extracted image assets promoted
+    into `dest.parent/assets/` and the staged file installed as `dest`
+    (`os.replace`). Any ingestion failure removes the whole staging
+    directory, leaving an existing `dest`/`dest.parent/assets/` untouched.
 
     Parameters
     ----------
@@ -268,10 +271,30 @@ async def _ingest_upload_atomically(
     except Exception:
         shutil.rmtree(staging_dir, ignore_errors=True)
         raise
-    _install_staged_assets(staging_dir, dest.parent)
-    os.replace(physical_path, dest)
+    await run_in_threadpool(_install_if_current, pipeline, result, staging_dir, dest)
     shutil.rmtree(staging_dir, ignore_errors=True)
     return result
+
+
+def _install_if_current(
+    pipeline: IngestionPipeline, result: dict[str, Any], staging_dir: Path, dest: Path
+) -> None:
+    """Install the staged file and assets only if this upload's revision is still the stored one.
+
+    Concurrent uploads of the same document can commit in one order and
+    reach this step in the other; under the per-document install lock, the
+    one whose checksum is no longer stored skips the install, so the file
+    on disk always matches the committed chunks.
+    """
+    with pipeline.vectorstore.document_install_lock(result["document_id"]) as stored:
+        if stored != result["checksum"]:
+            logger.info(
+                "upload_install_superseded",
+                extra={"document_id": result["document_id"], "dest": str(dest)},
+            )
+            return
+        _install_staged_assets(staging_dir, dest.parent)
+        os.replace(staging_dir / dest.name, dest)
 
 
 def _build_ingest_caller_context(

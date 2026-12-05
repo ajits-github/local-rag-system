@@ -15,6 +15,7 @@ from rag.config import load_config
 from rag.graph.client import GraphUnavailableError
 from rag.ingestion.pipeline import IngestionPipeline
 from rag.loaders.registry import get_loader
+from rag.prompts.loader import load_prompt_template
 from rag.schemas import Chunk
 from rag.vectorstore.base import (
     DocumentGovernance,
@@ -27,7 +28,8 @@ class _VectorStore:
     """Tracks document checksums, graph checksums, and stored chunks in memory."""
 
     def __init__(self) -> None:
-        self._documents: dict[tuple[str, str], tuple[str, str]] = {}
+        # (source, dataset_id) -> (document_id, checksum, pipeline_fingerprint)
+        self._documents: dict[tuple[str, str], tuple[str, str, str | None]] = {}
         self.graph_checksums: dict[str, str | None] = {}
         self.governance: dict[str, DocumentGovernance] = {}
         self.chunks: list[Chunk] = []
@@ -35,13 +37,20 @@ class _VectorStore:
     def get_or_create_document_id(self, source, checksum, dataset_id, pipeline_fingerprint=None):
         key = (source, dataset_id)
         if key not in self._documents:
-            self._documents[key] = (f"doc-{len(self._documents) + 1}", "")
+            self._documents[key] = (f"doc-{len(self._documents) + 1}", "", None)
             return self._documents[key][0], True
-        doc_id, existing = self._documents[key]
-        return doc_id, existing != checksum
+        doc_id, existing, fingerprint = self._documents[key]
+        return doc_id, existing != checksum or fingerprint != pipeline_fingerprint
 
     def replace_document_chunks(
-        self, document_id, checksum, chunks, *, governance=None, on_tenant_mismatch="preserve", **_
+        self,
+        document_id,
+        checksum,
+        chunks,
+        *,
+        pipeline_fingerprint=None,
+        governance=None,
+        on_tenant_mismatch="preserve",
     ):
         effective = resolve_document_governance(
             document_id,
@@ -50,7 +59,7 @@ class _VectorStore:
             on_tenant_mismatch,
         )
         key = next(k for k, v in self._documents.items() if v[0] == document_id)
-        self._documents[key] = (document_id, checksum)
+        self._documents[key] = (document_id, checksum, pipeline_fingerprint)
         self.governance[document_id] = effective
         self.chunks = apply_governance(list(chunks), effective)
         return effective
@@ -68,19 +77,31 @@ class _VectorStore:
     def get_graph_checksum(self, document_id):
         return self.graph_checksums.get(document_id)
 
-    def get_document_checksums_by_id(self, document_ids, dataset_id):
-        return {
-            doc_id: checksum
-            for (_, ds), (doc_id, checksum) in self._documents.items()
-            if doc_id in document_ids and ds == dataset_id
-        }
+    def get_document_revision(self, document_id):
+        return next(
+            (
+                (checksum, fp)
+                for doc_id, checksum, fp in self._documents.values()
+                if doc_id == document_id
+            ),
+            None,
+        )
 
     def graph_projection_lock(self, document_id):
         return nullcontext()
 
-    def set_graph_checksum(self, document_id, checksum):
-        if self.get_document_checksums_by_id([document_id], "ds").get(document_id) == checksum:
-            self.graph_checksums[document_id] = checksum
+    def exclusive_lease(self, name):
+        return nullcontext(True)
+
+    def set_graph_checksum(
+        self, document_id, checksum, *, pipeline_fingerprint=None, graph_revision=None
+    ):
+        stored = self.get_document_revision(document_id)
+        if stored is None or stored[0] != checksum:
+            return
+        if pipeline_fingerprint is not None and stored[1] != pipeline_fingerprint:
+            return
+        self.graph_checksums[document_id] = graph_revision or checksum
 
     def clear_graph_checksums(self, dataset_id):
         self.graph_checksums = {k: None for k in self.graph_checksums}
@@ -95,6 +116,17 @@ class _Embedder:
 
     def embed_query(self, text):
         return [0.0]
+
+
+class _CountingEmbedder(_Embedder):
+    """Counts document-embedding calls."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def embed_documents(self, texts):
+        self.calls += 1
+        return super().embed_documents(texts)
 
 
 class _GraphClient:
@@ -277,20 +309,89 @@ def test_late_projection_of_an_older_revision_is_refused(tmp_path: Path):
     doc = _doc(tmp_path)
     v1 = pipeline.ingest_file(doc, "ds")
     document_id = v1["document_id"]
-    v1_checksum = store.get_graph_checksum(document_id)
+    v1_checksum, v1_fingerprint = store.get_document_revision(document_id)
+    v1_graph = store.get_graph_checksum(document_id)
     v1_chunks = list(store.chunks)
     raw_v1 = get_loader(doc).load(doc)
 
     doc.write_text("Document Service now depends on Redis.", encoding="utf-8")
     pipeline.ingest_file(doc, "ds")
-    v2_checksum = store.get_graph_checksum(document_id)
+    v2_graph = store.get_graph_checksum(document_id)
     writes_before = len(client.writes)
 
-    stats = pipeline._run_graph_extraction(raw_v1, document_id, "ds", None, v1_checksum, v1_chunks)
+    stats = pipeline._run_graph_extraction(
+        raw_v1, document_id, "ds", None, v1_checksum, v1_chunks, v1_fingerprint
+    )
 
     assert stats is None
     assert len(client.writes) == writes_before
-    assert store.get_graph_checksum(document_id) == v2_checksum != v1_checksum
+    assert store.get_graph_checksum(document_id) == v2_graph != v1_graph
+
+
+def test_late_projection_with_the_same_bytes_but_an_older_pipeline_is_refused(tmp_path: Path):
+    """Same content checksum, older processing fingerprint: the stale projection must not publish.
+
+    Models two ingesters with different chunking configurations on the same
+    bytes, where the one built with the older configuration projects last.
+    """
+    pipeline, store, client = _pipeline()
+    doc = _doc(tmp_path)
+    document_id = pipeline.ingest_file(doc, "ds")["document_id"]
+    checksum, old_fingerprint = store.get_document_revision(document_id)
+    old_chunks = list(store.chunks)
+    key = next(k for k, v in store._documents.items() if v[0] == document_id)
+    store._documents[key] = (document_id, checksum, "fp-newer-chunking")
+    store.graph_checksums[document_id] = "newer-projection"
+    writes_before = len(client.writes)
+
+    stats = pipeline._run_graph_extraction(
+        get_loader(doc).load(doc), document_id, "ds", None, checksum, old_chunks, old_fingerprint
+    )
+
+    assert stats is None
+    assert len(client.writes) == writes_before
+    assert store.get_graph_checksum(document_id) == "newer-projection"
+
+
+def test_graph_config_change_reprojects_without_reembedding(tmp_path: Path):
+    """Changing only the graph extraction settings rebuilds the projection from stored chunks."""
+    pipeline, store, client = _pipeline()
+    doc = _doc(tmp_path)
+    pipeline.ingest_file(doc, "ds")
+    config = pipeline._config.model_copy(deep=True)
+    config.graph.extraction.min_confidence = 0.9
+    embedder = _CountingEmbedder()
+    retuned = IngestionPipeline(config, vectorstore=store, embedder=embedder, graph_client=client)
+    assert retuned.pipeline_fingerprint == pipeline.pipeline_fingerprint
+    runs_before = client.projection_runs()
+
+    first = retuned.ingest_file(doc, "ds")
+    retuned.ingest_file(doc, "ds")
+
+    assert first["changed"] is False and embedder.calls == 0
+    assert client.projection_runs() == runs_before + 1
+
+
+def test_graph_fingerprint_covers_the_extraction_prompt_and_model():
+    """A different prompt text or extraction model yields a different graph fingerprint."""
+    pipeline, _, _ = _pipeline()
+    config = pipeline._config
+    template = load_prompt_template(
+        str(config.agent_prompt_template_path(config.graph.extraction.extraction_prompt_path))
+    )
+    pipeline._graph_llm = object()
+    pipeline._graph_extraction_template = template
+    baseline = pipeline._compute_graph_fingerprint()
+
+    pipeline._graph_extraction_template = template.model_copy(
+        update={"system_template": template.system_template + " Extra rule."}
+    )
+    reworded = pipeline._compute_graph_fingerprint()
+    pipeline._graph_extraction_template = template
+    config.generation.model_name = "another-model"
+    other_model = pipeline._compute_graph_fingerprint()
+
+    assert len({baseline, reworded, other_model}) == 3
 
 
 def test_graph_checksum_is_not_advanced_for_a_revision_that_is_no_longer_current(tmp_path):
@@ -332,7 +433,7 @@ def test_scheduler_repairs_a_projection_lost_to_a_graph_outage(tmp_path: Path):
     pipeline, store, client = _pipeline()
     assert pipeline.checksum_is_file_digest is False
     store.get_document_checksums = lambda dataset_id: {
-        source: checksum for (source, _), (_, checksum) in store._documents.items()
+        source: checksum for (source, _), (_, checksum, _) in store._documents.items()
     }
     root = tmp_path / "kb"
     root.mkdir()
@@ -344,7 +445,7 @@ def test_scheduler_repairs_a_projection_lost_to_a_graph_outage(tmp_path: Path):
 
     client.healthy = False
     scan_source(pipeline, source, scan_config, [".md"])
-    (document_id,) = {doc_id for doc_id, _ in store._documents.values()}
+    (document_id,) = {doc_id for doc_id, _, _ in store._documents.values()}
     assert store.get_graph_checksum(document_id) is None
 
     client.healthy = True
