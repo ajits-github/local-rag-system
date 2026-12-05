@@ -659,6 +659,7 @@ def _dispatch_mcp_tool(
         config=config,
         mcp_app=mcp_app,
         case_approvals=state.case_approvals,
+        authorized_case_actions=state.authorized_case_actions,
     )
 
 

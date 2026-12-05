@@ -135,6 +135,7 @@ def mint_internal_token(
     auth: AuthorizationContext,
     config: AppConfig,
     case_approvals: Sequence[CaseApproval] = (),
+    authorized_case_actions: Sequence[CaseApproval] = (),
 ) -> str:
     """Mint a fresh, short-lived internal service token for one remote MCP call.
 
@@ -175,6 +176,10 @@ def mint_internal_token(
         Pre-authorized case-status transitions to attach, already
         bounded at the API boundary (see `rag.api.request_auth.
         enforce_case_approval_limits`).
+    authorized_case_actions : Sequence[CaseApproval], optional
+        The exact case changes the end user's request authorized, embedded
+        as an `authorized_case_actions` claim. The MCP server refuses any
+        agent write outside this list (and outside `case_approvals`).
 
     Returns
     -------
@@ -199,6 +204,12 @@ def mint_internal_token(
             f"security.auth.jwt.algorithm={jwt_config.algorithm!r} is not 'HS256'."
         )
     max_approvals = config.mcp.business_actions.max_case_approvals_per_request
+    if len(authorized_case_actions) > max_approvals:
+        raise RuntimeError(
+            f"Cannot mint an internal MCP service token: authorized_case_actions has "
+            f"{len(authorized_case_actions)} entries, exceeding the configured maximum of "
+            f"{max_approvals}."
+        )
     if len(case_approvals) > max_approvals:
         raise RuntimeError(
             f"Cannot mint an internal MCP service token: case_approvals has "
@@ -223,6 +234,10 @@ def mint_internal_token(
         claims["aud"] = jwt_config.audience
     if case_approvals:
         claims["case_approvals"] = [a.model_dump(mode="json") for a in case_approvals]
+    if authorized_case_actions:
+        claims["authorized_case_actions"] = [
+            a.model_dump(mode="json") for a in authorized_case_actions
+        ]
     key = config.jwt_signing_key()
     return jwt.encode(claims, key, algorithm="HS256")
 
@@ -235,6 +250,7 @@ async def _call_tool_async(
     config: AppConfig,
     mcp_app: Any | None,
     case_approvals: Sequence[CaseApproval] = (),
+    authorized_case_actions: Sequence[CaseApproval] = (),
 ) -> dict[str, Any] | None:
     """Open one fresh MCP session, call `tool_name`, and return its raw structured result.
 
@@ -247,7 +263,7 @@ async def _call_tool_async(
     needed here.
     """
     client_cfg = config.mcp.client
-    token = mint_internal_token(auth, config, case_approvals)
+    token = mint_internal_token(auth, config, case_approvals, authorized_case_actions)
     headers: dict[str, str] = {"Authorization": f"Bearer {token}"}
     # Injects the current OpenTelemetry span's trace context (if tracing is
     # enabled), so Jaeger shows one connected trace across the agent -> MCP
@@ -311,6 +327,12 @@ def _render_case_action_outcome(outcome: CaseActionOutcome) -> str:
         )
     if outcome.outcome == "already_in_status":
         return f"Case {outcome.case_id} is already {outcome.new_status}; no change was made."
+    if outcome.outcome == "action_proposed":
+        return (
+            f"A status change for case {outcome.case_id} from {outcome.previous_status} to "
+            f"{outcome.new_status} was proposed but not applied, because the request did not "
+            f"authorize it. No change has been made; status remains {outcome.previous_status}."
+        )
     if outcome.outcome == "invalid_transition":
         return (
             f"Requested status change for case {outcome.case_id} from "
@@ -393,6 +415,7 @@ def dispatch_remote_tool_sync(
     config: AppConfig,
     mcp_app: Any | None,
     case_approvals: Sequence[CaseApproval] = (),
+    authorized_case_actions: Sequence[CaseApproval] = (),
 ) -> list[SearchResult]:
     """Dispatch one remote business-tool call, synchronously, and return it as agent evidence.
 
@@ -426,6 +449,9 @@ def dispatch_remote_tool_sync(
         Trusted, pre-authorized transitions for `update_case_status`,
         forwarded to `mint_internal_token`. Ignored (harmless) for the
         two read tools.
+    authorized_case_actions : Sequence[CaseApproval], optional
+        The case changes the end user's request authorized, forwarded to
+        `mint_internal_token`.
 
     Returns
     -------
@@ -454,6 +480,7 @@ def dispatch_remote_tool_sync(
         config=config,
         mcp_app=mcp_app,
         case_approvals=case_approvals,
+        authorized_case_actions=authorized_case_actions,
     )
     raw_result = anyio.run(call)
     if raw_result is None:

@@ -285,6 +285,7 @@ def update_case_status(
     identity: VerifiedIdentity | None,
     cross_tenant_support_roles: list[str],
     approved_transitions: Sequence[CaseApproval] = (),
+    authorized_actions: Sequence[CaseApproval] | None = None,
 ) -> CaseActionOutcome | None:
     """Request a status change for one case, enforcing transition and approval rules.
 
@@ -308,6 +309,13 @@ def update_case_status(
         Pre-authorized `(case_id, new_status)` pairs, resolved from a
         trusted, signed channel (see `rag.agent.mcp_client.
         mint_internal_token`), never from a tool argument.
+    authorized_actions : Sequence[CaseApproval] | None
+        The exact changes the end user's request authorized, from the same
+        signed channel. `None` means the caller is not acting through the
+        agent and is not checked here. Otherwise a change outside this
+        list (and outside `approved_transitions`) returns
+        `"action_proposed"` without mutating. Checked after the no-op
+        outcomes, so only a change that would apply is refused.
 
     Returns
     -------
@@ -362,6 +370,25 @@ def update_case_status(
             )
             return CaseActionOutcome(
                 outcome="invalid_transition",
+                case_id=case_id,
+                previous_status=previous_status,
+                new_status=new_status,
+                updated_at=case.updated_at,
+            )
+
+        if authorized_actions is not None and not any(
+            a.case_id == case_id and a.new_status == new_status
+            for a in (*authorized_actions, *approved_transitions)
+        ):
+            log_audit_event(
+                "case_action_not_authorized_by_request",
+                subject=pseudonymous_subject(identity.subject),
+                case_id=case_id,
+                from_status=previous_status,
+                to_status=new_status,
+            )
+            return CaseActionOutcome(
+                outcome="action_proposed",
                 case_id=case_id,
                 previous_status=previous_status,
                 new_status=new_status,

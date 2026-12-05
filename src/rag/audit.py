@@ -52,6 +52,7 @@ AuthEventType = Literal[
     "case_action_approval_required",
     "case_action_executed",
     "case_action_invalid_transition",
+    "case_action_not_authorized_by_request",
     "feedback_submitted",
     "database_pool_exhausted",
     "database_integrity_violation",

@@ -256,7 +256,9 @@ def test_update_case_status_is_never_retried_within_the_same_run(monkeypatch):
     """
     from rag.agent import mcp_client
 
-    def _fake_dispatch(tool_name, args, *, auth, config, mcp_app, case_approvals=()):
+    def _fake_dispatch(
+        tool_name, args, *, auth, config, mcp_app, case_approvals=(), authorized_case_actions=()
+    ):
         return [SearchResult(chunk=_chunk(), score=1.0, origin="mcp_remote")]
 
     monkeypatch.setattr(mcp_client, "dispatch_remote_tool_sync", _fake_dispatch)
@@ -296,7 +298,9 @@ def test_remote_tool_connection_failure_is_recorded_not_raised(monkeypatch):
     """
     from rag.agent import mcp_client
 
-    def _failing_dispatch(tool_name, args, *, auth, config, mcp_app, case_approvals=()):
+    def _failing_dispatch(
+        tool_name, args, *, auth, config, mcp_app, case_approvals=(), authorized_case_actions=()
+    ):
         raise ConnectionError("MCP server unreachable")
 
     monkeypatch.setattr(mcp_client, "dispatch_remote_tool_sync", _failing_dispatch)
@@ -384,7 +388,13 @@ def test_no_remote_tool_arg_model_accepts_an_auth_or_identity_field():
         assert field not in GetCustomerCaseArgs.model_fields
         assert field not in GetCaseStatusArgs.model_fields
         assert field not in UpdateCaseStatusArgs.model_fields
-    for field in ("approved", "approval", "approval_token", "case_approvals"):
+    for field in (
+        "approved",
+        "approval",
+        "approval_token",
+        "case_approvals",
+        "authorized_case_actions",
+    ):
         assert field not in UpdateCaseStatusArgs.model_fields
 
     with pytest.raises(pydantic.ValidationError):

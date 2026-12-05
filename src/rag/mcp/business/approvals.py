@@ -19,17 +19,73 @@ service token (`sub`/`token_use` match `mint_internal_token`'s fixed
 markers), and only when that same token's own `roles` claim -- the
 original caller's already-role-gated roles, embedded by `mint_internal_
 token` -- still intersects `mcp.business_actions.approval_roles`.
+
+`authorized_case_actions` is read from the same internal token: the exact
+changes the end user's agent request named. An agent write outside that
+list is refused, so the model can propose a change but never authorize one.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import Any
 
 import jwt
 from pydantic import ValidationError
 
 from rag.config import AppConfig
 from rag.mcp.business.schemas import MAX_CASE_APPROVALS, CaseApproval
+
+
+def _internal_service_claims(
+    headers: Mapping[str, str] | None, config: AppConfig
+) -> dict[str, Any] | None:
+    """Return the verified claims of an internal service token, or `None` for any other call."""
+    if not config.security.auth.enabled:
+        return None
+
+    header = None
+    if headers is not None:
+        header = headers.get("authorization") or headers.get("Authorization")
+    if header is None:
+        return None
+
+    scheme, _, token = header.partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        return None
+
+    jwt_config = config.security.auth.jwt
+    try:
+        claims: dict[str, Any] = jwt.decode(
+            token,
+            config.jwt_signing_key(),
+            algorithms=[jwt_config.algorithm],
+            issuer=jwt_config.issuer,
+            audience=jwt_config.audience,
+            leeway=jwt_config.leeway_seconds,
+            options={"require": []},
+        )
+    except jwt.InvalidTokenError:
+        return None
+
+    if claims.get("sub") != config.mcp.client.internal_token_subject:
+        return None
+    if claims.get("token_use") != "mcp_internal_service":
+        return None
+    return claims
+
+
+def _parse_case_actions(raw: object) -> list[CaseApproval]:
+    """Validate a claim's list of `(case_id, new_status)` pairs, dropping malformed entries."""
+    if not isinstance(raw, list):
+        return []
+    parsed: list[CaseApproval] = []
+    for item in raw[:MAX_CASE_APPROVALS]:
+        try:
+            parsed.append(CaseApproval.model_validate(item))
+        except ValidationError:
+            continue
+    return parsed
 
 
 def resolve_case_action_approvals(
@@ -54,52 +110,38 @@ def resolve_case_action_approvals(
         token, that token's own `roles` claim holds no approval role,
         or the claim is missing or malformed.
     """
-    if not config.security.auth.enabled:
+    claims = _internal_service_claims(headers, config)
+    if claims is None:
         return []
-
-    header = None
-    if headers is not None:
-        header = headers.get("authorization") or headers.get("Authorization")
-    if header is None:
-        return []
-
-    scheme, _, token = header.partition(" ")
-    if scheme.lower() != "bearer" or not token:
-        return []
-
-    jwt_config = config.security.auth.jwt
-    try:
-        claims = jwt.decode(
-            token,
-            config.jwt_signing_key(),
-            algorithms=[jwt_config.algorithm],
-            issuer=jwt_config.issuer,
-            audience=jwt_config.audience,
-            leeway=jwt_config.leeway_seconds,
-            options={"require": []},
-        )
-    except jwt.InvalidTokenError:
-        return []
-
-    client_cfg = config.mcp.client
-    if claims.get("sub") != client_cfg.internal_token_subject:
-        return []
-    if claims.get("token_use") != "mcp_internal_service":
-        return []
-
     approval_roles = set(config.mcp.business_actions.approval_roles)
     token_roles = set(claims.get("roles") or [])
     if not token_roles & approval_roles:
         return []
+    return _parse_case_actions(claims.get("case_approvals") or [])
 
-    raw = claims.get("case_approvals") or []
-    if not isinstance(raw, list):
-        return []
 
-    approvals: list[CaseApproval] = []
-    for item in raw[:MAX_CASE_APPROVALS]:
-        try:
-            approvals.append(CaseApproval.model_validate(item))
-        except ValidationError:
-            continue
-    return approvals
+def resolve_authorized_case_actions(
+    headers: Mapping[str, str] | None, config: AppConfig
+) -> list[CaseApproval] | None:
+    """Extract the case changes the end user's agent request explicitly authorized.
+
+    Parameters
+    ----------
+    headers : Mapping[str, str] | None
+        The current MCP request's transport headers.
+    config : AppConfig
+        Application configuration.
+
+    Returns
+    -------
+    list[CaseApproval] | None
+        `None` when the call does not carry an internal service token, so
+        the caller is acting directly rather than through the agent.
+        Otherwise the token's `authorized_case_actions` pairs, empty when
+        the claim is missing or malformed, so an agent write is refused
+        unless the request named that exact change.
+    """
+    claims = _internal_service_claims(headers, config)
+    if claims is None:
+        return None
+    return _parse_case_actions(claims.get("authorized_case_actions") or [])
