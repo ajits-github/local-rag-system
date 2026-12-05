@@ -473,10 +473,13 @@ which writes an audit row and clears the graph checksum.
 unique sibling directory of the destination (same filesystem, same
 filename, so loader-derived titles and image names are correct). Size
 validation, parsing, governance, and the DB write all run against the
-staged file. Only after full success are extracted assets moved into the
-dataset's `assets/` folder and the file installed with `os.replace`; any
-failure deletes the staging directory, leaving a previously accepted file
-intact. Each dataset has its own directory under `UPLOAD_DIR`
+staged file. Only after full success, and only while the upload's checksum
+is still the document's stored checksum (checked under a per-document
+advisory lock, `VectorStore.document_install_lock`), are extracted assets
+moved into the dataset's `assets/` folder and the file installed with
+`os.replace`. A concurrent upload that committed earlier but reaches this
+step later therefore never overwrites the newer file. Any failure deletes
+the staging directory, leaving a previously accepted file intact. Each dataset has its own directory under `UPLOAD_DIR`
 (`_dataset_upload_dir`: a sanitized slug plus a digest of the exact
 `dataset_id`), so the same filename uploaded to two datasets never shares a
 physical file; within one dataset the ownership check rejects a

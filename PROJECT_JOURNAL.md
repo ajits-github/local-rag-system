@@ -11805,3 +11805,30 @@ Production issuer/audience/token lifetime. The administrative operation is autho
 
 ### Next recommended step
 Review the diff, then commit.
+
+## 2026-12-04 (session 36, continued): audit 38.4 fixes
+
+### Context
+An independent static re-audit of `main` at `c9ec535` (`.claude-prompts/38.4-...`, untracked) reported 10 findings. Each was checked against the code first (`38.5-...`); nine are real and one (AUDIT-03) is a false positive.
+
+### Changes
+- Upload install is fenced: `_install_if_current` installs under `VectorStore.document_install_lock` only while the stored checksum is this upload's; `ingest_file` returns `checksum` (SEC-028).
+- Graph revision: `graph_checksum` stores sha256 of the content checksum, the stored pipeline fingerprint and a new graph fingerprint (extraction settings, prompt, model); the fence and `set_graph_checksum` compare checksum and fingerprint (GRAPH-015).
+- Projection locks use a separate coordination pool with a blocking semaphore (`vectorstore.coordination_maxconn`, default 4) (BUG-019).
+- The scheduler's lock file is replaced by `VectorStore.exclusive_lease`, a Postgres advisory lock on its own connection; `lock_stale_seconds` removed (DIST-007).
+- Vision enrichment uses the stored owner (SEC-025 follow-up); `discover_files` skips files resolving outside the root (SEC-029); the legacy migration copies only contained assets of verified documents and quarantines the rest (SEC-024 follow-up).
+- AGT-008 opened for the agent write-intent gap; it needs an API decision.
+
+### Findings
+- A first version cleaned up the staging directory when the install step raised; `test_upload_crash_window.py` failed, since that directory is the crash evidence SEC-007 relies on. Reverted to the original cleanup.
+- The symlink tests skip on this Windows host; the same scenario passed on Linux in a throwaway container from the API image.
+- A Bash heredoc halved the backslashes of an escape sequence, writing literal newlines into a test string; scripts containing escapes are now written with the Write tool.
+
+### Verification
+Unit: 1638 passed, 11 skipped. Full integration with PostgreSQL, Neo4j and Ollama live: 233 passed, 2 xfailed (AGT-004), 2 failed (the crash-window regression above), and that file passes after the fix. mypy, ruff and `mkdocs build --strict` clean.
+
+### Open problems
+AGT-008. Embedding model revisions are not pinned by the fingerprint. A scanner whose connection drops mid-round loses its lease while still running.
+
+### Next recommended step
+Review the diff, then commit.

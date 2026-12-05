@@ -85,8 +85,12 @@ stopped, so nothing writes while rows and files move.
      The document's chunks are intact, but its original file is gone; re-upload it
      after the migration.
    - `missing`: no file on disk; only the stored path changes.
-   - `assets_unverified`: referenced images that will be copied as found. Legacy
-     extracted images shared one folder, so check them if vision is on.
+   - `assets_unverified`: referenced images that will be copied as found, only for
+     a document whose own bytes verified. Legacy extracted images shared one
+     folder, so check them if vision is on.
+   - `assets_quarantined`: referenced images that will not be copied, because the
+     document failed verification or the reference leaves the upload directory.
+     Review them by hand.
    - `conflict_target_exists`: a document already uses the new path; resolve it by hand.
 5. Run it again with `--apply`. Every `document_id`, chunk, and embedding is kept,
    so a later re-upload of the same filename to the same dataset replaces that
@@ -104,6 +108,12 @@ stopped, so nothing writes while rows and files move.
    (SELECT 1 FROM chunks c WHERE c.document_id = d.document_id)` must be 0.
 7. Check what is still unrebuilt:
    `SELECT dataset_id, count(*) FROM documents WHERE pipeline_fingerprint IS NULL GROUP BY 1`.
+
+With graph extraction on, `documents.graph_checksum` now holds a graph revision
+rather than the plain content checksum, so each document's graph projection is
+rebuilt once, from its stored chunks, on its next ingest. No re-embedding is
+involved. The scheduler's `lock_stale_seconds` setting no longer exists (its scan
+lease is a Postgres advisory lock) and is ignored if still present.
 
 Rollback: restore the backup, or run the previous release against the migrated
 database (it ignores the new columns, but it looks for uploads directly under

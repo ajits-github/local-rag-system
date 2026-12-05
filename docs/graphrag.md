@@ -78,24 +78,31 @@ query template uses it yet.
 ## Extraction
 
 The stage runs after the Postgres commit, and a failure in it cannot fail or
-roll back the ingestion. A successful write records the document's checksum
-in `documents.graph_checksum`; when that is missing or stale, an otherwise
-unchanged re-ingest re-projects the document from its stored chunks, without
+roll back the ingestion. A successful write records a graph revision in
+`documents.graph_checksum`: a digest of the content checksum, the stored
+pipeline fingerprint, and a graph fingerprint (the `graph.extraction`
+settings, the loaded extraction prompt, and the extraction model when LLM
+extraction is on). When that is missing or stale, an otherwise unchanged
+re-ingest re-projects the document from its stored chunks, without
 re-embedding. That covers a graph write that failed while Neo4j was down,
-graph extraction enabled after ingestion, and a graph-only reset
-(`IngestionPipeline.reset_graph`, which deletes the dataset's facts and clears
-its graph checksums). Every projection, first write or repair, takes the
+graph extraction enabled after ingestion, a changed extraction prompt, model
+or setting, and a graph-only reset (`IngestionPipeline.reset_graph`, which
+deletes the dataset's facts and clears its graph checksums). Every projection, first write or repair, takes the
 document's tenant, roles and classification from its recorded governance on
 the `documents` row, read under the projection lock, never from the request
 that triggered it; a repair takes lifecycle fields (status, version, trust)
 from its stored chunks.
 
 Projection of one document runs under a Postgres advisory lock
-(`VectorStore.graph_projection_lock`) and only while its checksum is still the
-document's stored checksum, so an older ingestion reaching the graph stage
-after a newer revision committed skips the projection instead of replacing
-the newer one. `set_graph_checksum` likewise records a checksum only while it
-is still current.
+(`VectorStore.graph_projection_lock`) and only while its checksum and pipeline
+fingerprint are still the document's stored values, so an older ingestion
+reaching the graph stage after a newer revision committed, including one with
+the same bytes but an older chunking or embedding configuration, skips the
+projection instead of replacing the newer one. `set_graph_checksum` repeats
+that check in its `UPDATE`. The locks use their own small connection pool
+(`vectorstore.coordination_maxconn`, default 4), so a long projection never
+holds a connection that queries need; it is also the most projections that
+run at once, and further ones wait for a slot.
 
 - **Deterministic.** `extract_and_write_for_document` writes a `Document` node
   keyed on the Postgres `document_id`, a `Category` node with `PART_OF`, and a

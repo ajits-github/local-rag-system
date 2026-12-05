@@ -474,7 +474,10 @@ HTTP request
   the staged file. Only once `IngestionPipeline.ingest_file` fully
   succeeds are any extracted image assets promoted into `UPLOAD_DIR/
   assets/` (`_install_staged_assets`) and the staged file installed via
-  `os.replace`. Any failure (oversized, unsupported extension, parse
+  `os.replace`, and only while its checksum is still the document's stored
+  one (`_install_if_current`, under a per-document advisory lock), so of
+  two concurrent uploads the one whose revision lost never overwrites the
+  file. Any failure (oversized, unsupported extension, parse
   failure, governance rejection) removes the whole staging directory; an
   existing same-name accepted file (and `UPLOAD_DIR/assets/`) is never
   touched. `ingest_file` gained a `source_override: str | None` parameter
