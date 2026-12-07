@@ -744,12 +744,7 @@ captured setup, architecture, and conclusions.
 
 ## Project Notes
 
-- [`PROJECT_JOURNAL.md`](PROJECT_JOURNAL.md) is the detailed, dated
-  chronological engineering log: implementation history, experiment
-  notes, and debugging narratives as they happened.
-- [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) is the curated, interview-focused version of
-  the same work: concrete problem/diagnosis/solution/result writeups
-  with before/after metrics, organized by topic rather than by date.
+- [`CHANGELOG.md`](CHANGELOG.md) summarizes notable changes by date.
 - [`SECURITY.md`](SECURITY.md) is the vulnerability-reporting and
   control-summary file.
 - [`docs/`](docs/) contains the maintained design documentation.
